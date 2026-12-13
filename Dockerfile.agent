@@ -1,0 +1,31 @@
+# Node agent image. Also the node labeler: same binary, different --role.
+#
+# scratch on purpose, and for a specific reason: the agent hosts the gRPC device
+# plugin that the kubelet dials over a unix socket in /var/lib/kubelet/device-plugins.
+# A minimal image with no shell means a compromised device-plugin process cannot
+# exec a vendor tool, and it keeps the image under ~20MB for offline transfer.
+#
+# What is NOT baked in: any vendor SDK, three vendor drivers, `nvidia-smi`,
+# `rocm-smi`, `ppu-smi`, `npu-smi`, `mx-smi`. All of those are read from the host
+# through hostPath when the adapter needs them. Baking one in would mean shipping a
+# 2GB image to every node that has a different GPU.
+FROM golang:1.22 AS build
+WORKDIR /src
+COPY go.mod go.sum* ./
+RUN go mod download || true
+COPY . .
+ARG VERSION=v0.1.0
+ARG GIT_COMMIT=unknown
+ARG BUILD_DATE=unknown
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \
+    -ldflags "-s -w \
+      -X github.com/liqcui/universal-gpu-operator/internal/version.Version=${VERSION} \
+      -X github.com/liqcui/universal-gpu-operator/internal/version.Commit=${GIT_COMMIT} \
+      -X github.com/liqcui/universal-gpu-operator/internal/version.BuildDate=${BUILD_DATE}" \
+    -o /out/accelerator-agent ./cmd/agent
+
+FROM scratch
+# Static binary, no /etc/passwd: the pod runs as the host's root or as whatever
+# runAsUser the DaemonSet sets, and there is no shell to run as anyone.
+COPY --from=build /out/accelerator-agent /accelerator-agent
+ENTRYPOINT ["/accelerator-agent"]

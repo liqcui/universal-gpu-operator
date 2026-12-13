@@ -1,0 +1,195 @@
+# 0005 — 生命周期与状态机
+
+## 1. 组件顺序与依赖
+
+```
+nodeFeature ──► driver ──► runtime ──► devicePlugin ──► validator
+                  │                        ▲
+                  └──► labeler ────────────┘
+                  └──► topology
+                  └──► metrics
+```
+
+| 组件 | dependsOn | 说明 |
+|---|---|---|
+| `nodeFeature` | — | 让节点能被后续组件选中（PCI 标签） |
+| `driver` | nodeFeature | 驱动校验通过 → `accelerator.com/ready=true` |
+| `runtime` | driver | 仅当**节点上**存在需要 hook 的厂商时才真正产生对象 |
+| `devicePlugin` | driver, runtime | 上报资源 |
+| `labeler` | — | 全节点写 `installed`（含 false），不能被 driver 阻塞 |
+| `topology` | devicePlugin | 需要设备枚举结果 |
+| `metrics` | devicePlugin | 需要设备枚举结果 |
+| `validator` | devicePlugin, labeler | 真起 Pod 验证 |
+
+`runtime` 的特殊性：它是一个组件，但在**某些节点上产生零对象**。这不是"未启用"，而是"本节点不需要"。所以它的状态必须按节点视角解释：
+
+```
+runtime 组件 Ready 条件：
+  所有存在 NeedsRuntimeHook 厂商的节点，其 runtime 均 Detect 成功
+  不存在此类节点 → Ready（空真），message = "no node requires a runtime hook"
+```
+
+写成 `Ready（空真）/Ready(no nodes require hook)` 比 `NotReady` 或 `Blocked` 都准确。这是"组件状态必须能表达空集"的一个例子。
+
+## 2. 集群级状态机
+
+`AcceleratorClusterPolicy.status.phase`：
+
+```
+Pending ──► Ready
+   │          │
+   └──► NotReady ◄──┘
+          │
+          └──► Error
+```
+
+与任务 1 相同的四态与优先级（Error > NotReady > Ready），但多两个 reason：
+
+| reason | 含义 |
+|---|---|
+| `NoAcceleratorNode` | 全集群没有匹配到任何厂商，通常是 PCI ID 或 NFD 配置问题 |
+| `VendorMismatch` | 策略启用了某厂商但集群里没有该厂商节点（配置错误，不阻断其他厂商） |
+
+`VendorMismatch` 只告警不阻断：一个策略同时服务 NVIDIA 池和平头哥池是合法用法。
+
+## 3. 节点级状态：三态而非二态
+
+节点 Condition `AcceleratorReady`：
+
+| status | reason | 何时 |
+|---|---|---|
+| True | `Ready` | 至少一个厂商 ready，且 allocatable 数量与枚举一致 |
+| False | `DriverNotReady` | 所有厂商驱动校验失败 |
+| False | `RuntimeNotReady` | 需要 hook 但 runtime 未就绪 |
+| False | `DeviceEnumerationFailed` | 适配器枚举持续失败 |
+| False | `NoCapabilityMatch` | 有硬件但适配器拒绝（如未知 SKU） |
+| Unknown | `NoAcceleratorHardware` | 节点无卡（**不是故障**，是全节点 labeler 的正常状态） |
+
+最后一行是关键：无卡节点必须是 `Unknown` 而不是 `False`，否则集群级"多少节点异常"的告警会被无卡节点淹没。
+
+## 4. 设备级状态
+
+设备不进 Condition，进 `AcceleratorNodeProfile`：
+
+```yaml
+status:
+  vendors:
+  - id: theader
+    ready: true
+    driver: {version: 2.3.0, modules: [alipci, alixpu, alixpu_peermem]}
+    runtime: {required: false}
+    devices:
+    - {uuid: "0000:3b:00.0", bdf: "0000:3b:00.0", index: 0, model: M890P,
+       memoryMiB: 65536, numa: 0, health: Healthy, devNodes: [...]}
+```
+
+设备状态机（每次 discover 重算，无记忆）：
+
+```
+       ┌──────────┐  rdev 校验失败 / 严重告警   ┌───────────┐
+       │ Healthy  │──────────────────────────►│ Unhealthy │
+       └────┬─────┘                            └─────┬─────┘
+            │ 温度高 / ECC 可纠正多                  │ 恢复
+            ▼                                        │
+       ┌──────────┐                                  │
+       │ Degraded │◄─────────────────────────────────┘
+       └────┬─────┘
+            │ 无法读取
+            ▼
+       ┌──────────┐
+       │ Unknown  │  ← 不分配
+       └──────────┘
+```
+
+`Degraded` 仍可分配（容量不该因为告警被拿走），`Unhealthy`/`Unknown` 立即从 `ListAndWatch` 中移除。
+
+## 5. 收敛时序（混合集群）
+
+```
+t0     apply policy（nvidia + theader 两个厂商池）
+t0     nodeFeature → 两厂商 NodeFeatureRule 生效
+t0+20s A 节点(NVIDIA) 得 accelerator.com/vendor=nvidia；B 节点得 t-head
+t0+21s driver DS 在两节点启动，校验各自驱动
+t0+25s A: ready=true（nvidia 模块 + smi 正常）；B: ready=true（PPU 三模块）
+t0+26s runtime: A 节点需要 toolkit → 检测 containerd handler，存在则 Ready
+                B 节点 NeedsRuntimeHook=false → 不产生对象，空真 Ready
+t0+30s devicePlugin → A 上报 8，B 上报 8（统一资源）
+t0+31s labeler → 全节点写 installed；无卡节点写 false
+t0+35s profiles 出现两条，vendors 分别为 nvidia/theader
+t0+40s validator → 每个厂商池各起一个 Pod（按 vendor 标签分组）
+t0+45s phase=Ready
+```
+
+第 6 行是 `runtime` 与 `validator` 在混合集群里最容易写错的地方：validator 必须**按厂商池**分别验证，否则它可能永远只验证第一个池。
+
+## 6. 故障路径
+
+### 6.1 某厂商驱动缺失（另一厂商正常）
+
+```
+driver.Status = NotReady{reason: VendorDriverNotReady, message: "theader: alixpu not loaded on 3/8 nodes"}
+devicePlugin = Ready（NVIDIA 部分正常上报）
+phase = NotReady（有组件未 Ready）
+节点 B1..B3: AcceleratorReady=False{DriverNotReady}
+节点 A1..A8: 正常分配
+```
+
+**不因为一个厂商坏了就整体停摆**。这是统一 Operator 必须做到的事。
+
+### 6.2 运行时未配置
+
+```
+runtime.Status = NotReady{reason: RuntimeNotConfigured,
+  message: "nvidia nodes: nvidia-container-runtime missing from containerd handlers"}
+devicePlugin = Blocked{reason: DependencyNotReady}
+```
+
+于此同时 `theader` 节点的设备插件也 Blocked 了——这是**当前实现的已知代价**：`devicePlugin` 组件是节点级 DaemonSet，runtime 未就绪只影响部分节点，但组件状态是集群级的，表现为整体 Blocked。
+
+处置：见 0006 的后续工作——把 `devicePlugin` 的 Ready 判定改为"按节点多数就绪"，并在 Profile 层暴露 per-node 差异。当前实现接受这个粗糙度，因为它只影响状态展示，不影响数据面（B 节点插件仍工作）。
+
+### 6.3 适配器解析瞬时失败
+
+```
+Enumerate 返回 error → agent 保留上一次成功的设备列表
+profile.status.vendors[i].lastError 记录原因
+标签不变（避免调度抖动）
+metrics 的 accelerator_vendor_scrape_errors 递增
+```
+
+### 6.4 设备热插拔
+
+```
+discover 发现 7 张（原 8 张）
+→ deviceplugin.Update 只对变化 endpoint 推送 ListAndWatch
+→ kubelet 更新 allocatable
+→ labeler 写 count=7
+→ profile 更新
+```
+
+四个消费者在同一周期内一致。这就是"单一快照"的价值。
+
+## 7. 升级与回滚
+
+组件版本通过 `spec.vendors[id].image/version` 或全局 `spec.images.agent` 表达。变更触发 DaemonSet 滚动（`maxUnavailable=1`）。
+
+`Ready` 判定包含 `observedGeneration`，升级期间 phase 保持 NotReady。
+
+回滚 = Git 里改回版本号。`validator` 的 Job 名带镜像 hash，升级后自动重跑，升级失败不会等到业务报障才发现。
+
+## 8. 卸载与垃圾回收
+
+三类对象的归属必须分清楚，否则"卸载"会变成"删掉别人的东西"：
+
+| 对象 | 归属 | 卸载时 |
+|---|---|---|
+| DaemonSet / Job / Service / ConfigMap | 本 Operator（`app.kubernetes.io/managed-by=universal-gpu-operator`） | 随策略删除被 GC 回收 |
+| `NodeFeatureRule` | NFD 的 CRD | **不删**：它属于 NFD 的扩展点，另一个 NFD 配置可能引用同名规则 |
+| 宿主上的 `/dev`、驱动、`/etc/accelerator` | 宿主 | 从不触碰 |
+
+实现上靠两件事：
+
+1. **ownerReference**：`attachOwner` 给每个渲染出的对象设 controller 引用（策略是 cluster-scoped，可以拥有 namespaced 的从属对象，反向不允许）。没有它，删除策略后 DaemonSet 会留在集群里，而 `Owns(&appsv1.DaemonSet{})` 也永远不会触发——drift 只能靠 30s 定时 requeue 发现。
+2. **`components[x].state=disabled`**：走 `Cleanup`，只删带本 Operator managed-by 标签的对象，且拒绝碰 `ignored`。
+
+`ignored` 与 `disabled` 的差别在这里体现得最清楚：`ignored` 表示"这对象可能是别人的，我不管"；`disabled` 表示"这是我建的，现在拆掉"。

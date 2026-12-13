@@ -1,0 +1,70 @@
+# The admission webhook is the only cluster-wide write path in this project, so
+# its failure policy is the single most important line in this file.
+#
+# failurePolicy: Ignore
+#   If the webhook is down, pods are admitted unrewritten. A pod that asks for
+#   nvidia.com/gpu then simply never schedules (no device plugin advertises that
+#   name unless compatibility.publishNativeResources is on) — a visible, local,
+#   fixable failure. The alternative, Fail, converts a webhook outage into
+#   "cannot create any pod in the cluster", which is how a GPU feature takes down
+#   an unrelated batch job at 3am.
+#
+# Equivalent decision: no `objectSelector` on nodes, no rewrite of pods that
+# already carry an accelerator.com/ hint, and a `namespaceSelector` that skips
+# kube-system so a webhook bug cannot lock out the control plane itself.
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: accelerator-webhook
+  namespace: accelerator-system
+  labels:
+    app.kubernetes.io/part-of: universal-gpu-operator
+spec:
+  selector:
+    app.kubernetes.io/name: universal-gpu-operator
+  ports:
+    - name: webhook
+      port: 443
+      targetPort: 9443
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: accelerator-pod-rewrite
+  labels:
+    app.kubernetes.io/part-of: universal-gpu-operator
+webhooks:
+  - name: pod.accelerator.example.com
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    # 10s is generous for one Get of a cluster-scoped object. A webhook that
+    # needs longer than this is a webhook that will time out under load.
+    timeoutSeconds: 10
+    failurePolicy: Ignore
+    reinvocationPolicy: Never
+    matchPolicy: Equivalent
+    rules:
+      - operations: ["CREATE"]
+        apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: ["pods"]
+        scope: Namespaced
+    # Never rewrite our own components: the agent DaemonSet requests the unified
+    # resource and the validator Job requests it too, but a rewrite loop here
+    # would be an infinite reconcile.
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: ["kube-system", "accelerator-system", "ppu-system", "gpu-operator"]
+    clientConfig:
+      service:
+        name: accelerator-webhook
+        namespace: accelerator-system
+        path: /mutate-v1-pod
+        port: 443
+      # caBundle must match the serving cert. cert-manager's CA injector fills
+      # this in; for a manual install run deploy/webhook/gen-certs.sh and paste
+      # the base64 CA here.
+      caBundle: Cg==

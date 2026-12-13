@@ -1,0 +1,186 @@
+# AcceleratorNodeProfile is an *output* object: the node agent writes it, humans
+# and the scheduler read it. Treating it as a separate CRD from the policy keeps
+# desired state and observed state in different objects, which is what makes the
+# policy diffable (see docs/decisions/0004-node-profile-crd.md).
+#
+# Consequence worth knowing: the profile is NOT in the scheduling critical path.
+# If the profile write fails, devices still work; only per-vendor status reporting
+# and the driver/runtime component states degrade to "no profile yet".
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: acceleratornodeprofiles.accelerator.example.com
+  labels:
+    app.kubernetes.io/part-of: universal-gpu-operator
+spec:
+  group: accelerator.example.com
+  scope: Cluster
+  names:
+    plural: acceleratornodeprofiles
+    singular: acceleratornodeprofile
+    kind: AcceleratorNodeProfile
+    listKind: AcceleratorNodeProfileList
+    shortNames:
+      - anp
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Vendors
+          type: string
+          jsonPath: .status.vendors[*].id
+        - name: Devices
+          type: integer
+          jsonPath: .status.vendors[*].devices
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: Per-node accelerator hardware report written by the node agent.
+          required:
+            - spec
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              type: object
+              required:
+                - nodeName
+              properties:
+                nodeName:
+                  type: string
+                  description: >-
+                    The node this profile describes. Present so the profile can be
+                    found from a node without depending on the object name.
+            status:
+              type: object
+              properties:
+                observedGeneration:
+                  type: integer
+                  format: int64
+                lastUpdated:
+                  type: string
+                  format: date-time
+                warnings:
+                  type: array
+                  description: Non-fatal discovery problems, e.g. an unreadable procfs entry.
+                  items:
+                    type: string
+                vendors:
+                  type: array
+                  description: Ordered by vendor ID so repeated writes are byte-stable.
+                  items:
+                    type: object
+                    required:
+                      - id
+                      - ready
+                    properties:
+                      id:
+                        type: string
+                        description: Adapter ID from the compile-time registry.
+                      ready:
+                        type: boolean
+                        description: >-
+                          True only when the driver validated, the runtime
+                          requirement (if any) was met, and every device enumerated
+                          healthy.
+                      reason:
+                        type: string
+                      driver:
+                        type: object
+                        properties:
+                          version:
+                            type: string
+                          modules:
+                            type: object
+                            additionalProperties:
+                              type: string
+                          missingModules:
+                            type: array
+                            items:
+                              type: string
+                          ready:
+                            type: boolean
+                          message:
+                            type: string
+                      runtime:
+                        type: object
+                        properties:
+                          name:
+                            type: string
+                          version:
+                            type: string
+                          required:
+                            type: boolean
+                            description: >-
+                              False for vendors with no runtime hook (AMD, T-Head,
+                              MetaX). When every vendor reports required=false the
+                              cluster-level runtime component is Ready by vacuously
+                              true logic, and the message says so.
+                          ready:
+                            type: boolean
+                          message:
+                            type: string
+                      devices:
+                        type: array
+                        description: >-
+                          Device nodes are deliberately absent from this schema:
+                          they are an adapter implementation detail and publishing
+                          them invites workloads to depend on host paths.
+                        items:
+                          type: object
+                          required:
+                            - uuid
+                            - index
+                            - health
+                          properties:
+                            uuid:
+                              type: string
+                            bdf:
+                              type: string
+                            index:
+                              type: integer
+                              format: int32
+                            model:
+                              type: string
+                            memoryMiB:
+                              type: integer
+                              format: int32
+                            numa:
+                              type: integer
+                              format: int32
+                            health:
+                              type: string
+                              enum:
+                                - Healthy
+                                - Degraded
+                                - Unhealthy
+                                - Unknown
+                            reason:
+                              type: string
+                            capabilities:
+                              type: object
+                              properties:
+                                needsRuntimeHook:
+                                  type: boolean
+                                cdi:
+                                  type: boolean
+                                mig:
+                                  type: boolean
+                                slicing:
+                                  type: boolean
+                                metrics:
+                                  type: boolean
+                                topology:
+                                  type: boolean
+                                sharedControl:
+                                  type: boolean

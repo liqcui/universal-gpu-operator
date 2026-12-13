@@ -1,0 +1,28 @@
+# Control plane image.
+#
+# distroless static: the manager needs a CA bundle only when it talks to an API
+# server with a custom CA; in-cluster the token and CA are mounted into the pod by
+# the service-account machinery, so no certs are baked in here.
+#
+# The build stage compiles every adapter in pkg/vendor/vendors, including the
+# vendor SDK-free ones. Nothing links against libcuda/librocm/dlopen, which is the
+# whole point: the control plane must never need vendor libraries.
+FROM golang:1.22 AS build
+WORKDIR /src
+COPY go.mod go.sum* ./
+RUN go mod download || true
+COPY . .
+ARG VERSION=v0.1.0
+ARG GIT_COMMIT=unknown
+ARG BUILD_DATE=unknown
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \
+    -ldflags "-s -w \
+      -X github.com/liqcui/universal-gpu-operator/internal/version.Version=${VERSION} \
+      -X github.com/liqcui/universal-gpu-operator/internal/version.Commit=${GIT_COMMIT} \
+      -X github.com/liqcui/universal-gpu-operator/internal/version.BuildDate=${BUILD_DATE}" \
+    -o /out/universal-gpu-operator ./cmd/manager
+
+FROM gcr.io/distroless/static:nonroot
+COPY --from=build /out/universal-gpu-operator /universal-gpu-operator
+USER 65532:65532
+ENTRYPOINT ["/universal-gpu-operator"]

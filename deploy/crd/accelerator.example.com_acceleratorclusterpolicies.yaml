@@ -1,0 +1,316 @@
+# Hand-written equivalent of `controller-gen crd paths=./api/... output:crd:dir=deploy/crd`.
+#
+# Why hand-written: this repository is delivered offline and controller-gen is not
+# available at build time. The schema below is the v1 structural schema required
+# by Kubernetes 1.25+; `$ref`/`definitions` are NOT allowed there, so the
+# ComponentSpec shape is deliberately repeated for every component entry. That
+# duplication is what controller-gen emits too — do not "fix" it with YAML anchors.
+#
+# Verify after editing:
+#   kubeconform -strict -schema-location default deploy/crd/
+#
+# Note on `components` and `vendors`: both are maps keyed by free strings. This is
+# intentional (ADR in docs/architecture/0004): adding a vendor must not change the
+# CRD schema, otherwise every cluster has to re-apply the CRD to enable a new GPU.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: acceleratorclusterpolicies.accelerator.example.com
+  labels:
+    app.kubernetes.io/part-of: universal-gpu-operator
+spec:
+  group: accelerator.example.com
+  scope: Cluster
+  names:
+    plural: acceleratorclusterpolicies
+    singular: acceleratorclusterpolicy
+    kind: AcceleratorClusterPolicy
+    listKind: AcceleratorClusterPolicyList
+    shortNames:
+      - acp
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Phase
+          type: string
+          jsonPath: .status.phase
+        - name: Nodes
+          type: integer
+          jsonPath: .status.nodes.installed
+        - name: Devices
+          type: integer
+          jsonPath: .status.nodes.devices
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: |-
+            AcceleratorClusterPolicy is the single desired-state object for the
+            whole heterogeneous accelerator stack. Exactly one object named
+            "cluster" is honoured; any other name is reported and ignored.
+          required:
+            - spec
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              type: object
+              properties:
+                unifiedResource:
+                  type: string
+                  description: >-
+                    The only resource the device plugin advertises. Defaults to
+                    accelerator.com/gpu. Changing it after devices are advertised
+                    leaves stale capacity on existing nodes until the node agent
+                    restarts.
+                  default: accelerator.com/gpu
+                namespace:
+                  type: string
+                  description: Install namespace for components. Defaults to the operator namespace.
+                images:
+                  type: object
+                  properties:
+                    agent:
+                      type: string
+                    nodeLabeler:
+                      type: string
+                    nfd:
+                      type: string
+                    validator:
+                      type: string
+                compatibility:
+                  type: object
+                  properties:
+                    publishNativeResources:
+                      type: boolean
+                      description: >-
+                        Also advertise vendor-native resource names (nvidia.com/gpu,
+                        alibabacloud.com/ppu, ...). Off by default: two resource
+                        names for one card makes the scheduler see double capacity
+                        unless the webhook also rewrites every pod.
+                    aliases:
+                      type: object
+                      additionalProperties:
+                        type: string
+                      description: >-
+                        Map of native resource name to unified resource name, used by
+                        the admission webhook. Empty means the built-in table.
+                driver:
+                  type: object
+                  properties:
+                    mode:
+                      type: string
+                      enum:
+                        - validate
+                        - managed
+                      default: validate
+                      description: >-
+                        validate checks that the host driver is present and new
+                        enough. managed would install it, which this build refuses
+                        for every vendor (ADR-0005).
+                    minVersions:
+                      type: object
+                      additionalProperties:
+                        type: string
+                      description: 'Per-vendor minimum driver version, e.g. {"theader": "2.3.0"}.'
+                runtime:
+                  type: object
+                  properties:
+                    mode:
+                      type: string
+                      enum:
+                        - validate
+                        - managed
+                      default: validate
+                      description: >-
+                        validate reports whether the container runtime integration
+                        needed by a vendor is installed. Neither mode ever restarts
+                        containerd.
+                scheduling:
+                  type: object
+                  properties:
+                    enabled:
+                      type: boolean
+                      description: Serve the kube-scheduler extender.
+                    preferSameVendor:
+                      type: boolean
+                      description: Prefer nodes whose vendor matches the pod's accelerator.com/vendor hint.
+                    preferNUMA:
+                      type: boolean
+                      description: Prefer nodes where all requested cards fit in one NUMA group.
+                    listenAddr:
+                      type: string
+                      description: Extender bind address, e.g. ":8888".
+                components:
+                  type: object
+                  description: >-
+                    Per-component toggles keyed by name: nodeFeature, driver,
+                    runtime, devicePlugin, labeler, topology, metrics, validator.
+                    An unknown key is ignored by design so that a newer CRD can
+                    carry fields an older operator does not know.
+                  additionalProperties:
+                    type: object
+                    properties:
+                      state:
+                        type: string
+                        enum:
+                          - enabled
+                          - disabled
+                          - ignored
+                        description: >-
+                          enabled (default) reconciles. disabled removes the objects
+                          this operator owns. ignored leaves them entirely alone —
+                          the difference matters when another tool owns the same
+                          DaemonSet.
+                      image:
+                        type: string
+                      version:
+                        type: string
+                      args:
+                        type: array
+                        items:
+                          type: string
+                      env:
+                        type: object
+                        additionalProperties:
+                          type: string
+                vendors:
+                  type: object
+                  description: >-
+                    Per-vendor overrides keyed by adapter ID: nvidia, amd, ascend,
+                    theader, metax. Unknown IDs are reported as VendorMismatch, not
+                    rejected, so a policy written for a richer build still applies.
+                  additionalProperties:
+                    type: object
+                    properties:
+                      enabled:
+                        type: boolean
+                      driverMode:
+                        type: string
+                        enum:
+                          - validate
+                          - managed
+                      image:
+                        type: string
+                      version:
+                        type: string
+                      args:
+                        type: array
+                        items:
+                          type: string
+                      env:
+                        type: object
+                        additionalProperties:
+                          type: string
+            status:
+              type: object
+              properties:
+                observedGeneration:
+                  type: integer
+                  format: int64
+                phase:
+                  type: string
+                  enum:
+                    - Pending
+                    - NotReady
+                    - Ready
+                    - Error
+                components:
+                  type: array
+                  items:
+                    type: object
+                    required:
+                      - name
+                      - state
+                    properties:
+                      name:
+                        type: string
+                      state:
+                        type: string
+                        enum:
+                          - Ready
+                          - NotReady
+                          - Blocked
+                          - Disabled
+                          - Ignored
+                          - Error
+                      reason:
+                        type: string
+                      message:
+                        type: string
+                      ready:
+                        type: integer
+                        format: int32
+                      desired:
+                        type: integer
+                        format: int32
+                      updatedAt:
+                        type: string
+                        format: date-time
+                nodes:
+                  type: object
+                  properties:
+                    total:
+                      type: integer
+                      format: int32
+                    installed:
+                      type: integer
+                      format: int32
+                    ready:
+                      type: integer
+                      format: int32
+                    devices:
+                      type: integer
+                      format: int32
+                    byVendor:
+                      type: object
+                      additionalProperties:
+                        type: integer
+                        format: int32
+                conditions:
+                  type: array
+                  # These two markers are what controller-gen emits for
+                  # []metav1.Condition. Without them, a merge-patch writer can
+                  # duplicate a condition instead of replacing it.
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys:
+                    - type
+                  items:
+                    type: object
+                    required:
+                      - type
+                      - status
+                      - reason
+                      - lastTransitionTime
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                        enum:
+                          - "True"
+                          - "False"
+                          - Unknown
+                      reason:
+                        type: string
+                      message:
+                        type: string
+                      observedGeneration:
+                        type: integer
+                        format: int64
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+                lastReconcileTime:
+                  type: string
+                  format: date-time

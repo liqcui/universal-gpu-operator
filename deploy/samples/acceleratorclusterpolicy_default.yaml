@@ -1,0 +1,76 @@
+# The baseline policy. Apply this first; everything else is an override of it.
+#
+# Design note: this file is deliberately short. Every field it omits has a
+# documented default in the operator, and the defaults are the safe ones
+# (validate-only driver, no native resource names, extender off). A sample that
+# spelled out every field would look like documentation while actually being a
+# fork of the defaults, and the two drift apart silently.
+apiVersion: accelerator.example.com/v1alpha1
+kind: AcceleratorClusterPolicy
+metadata:
+  # Cluster-scoped and singleton. A second object is accepted by the API server
+  # but reported with an InvalidPolicyName event and left alone — much easier to
+  # debug than a CRD that pretends to be a singleton and silently picks one.
+  name: cluster
+spec:
+  unifiedResource: accelerator.com/gpu
+  namespace: accelerator-system
+
+  images:
+    agent: harbor.isuanova.com/suanova/accelerator-agent:v0.1.0
+    nodeLabeler: harbor.isuanova.com/suanova/accelerator-agent:v0.1.0
+    validator: busybox:1.36
+
+  compatibility:
+    # Off: one resource name, one source of truth for capacity. See ADR-0001.
+    publishNativeResources: false
+
+  driver:
+    mode: validate
+    minVersions:
+      theader: "2.3.0"
+
+  runtime:
+    # "validate" only reports. Neither mode restarts containerd.
+    mode: validate
+
+  scheduling:
+    enabled: false
+    preferSameVendor: true
+    preferNUMA: true
+
+  components:
+    nodeFeature:
+      state: enabled
+    driver:
+      state: enabled
+    runtime:
+      state: enabled
+    devicePlugin:
+      state: enabled
+    labeler:
+      state: enabled
+    topology:
+      state: enabled
+    metrics:
+      state: enabled
+    validator:
+      # Blocking on a Job that requests a real card is the slowest part of a
+      # cold start. enabled-on-demand is the recommended shape for production:
+      # apply this policy, then set validator to enabled for one reconcile.
+      state: ignored
+
+  vendors:
+    # The five adapters in this build. Setting enabled: false does NOT remove a
+    # driver; it removes this operator's involvement, which is what you want when
+    # the vendor's own operator already owns the node.
+    nvidia:
+      enabled: true
+    amd:
+      enabled: true
+    ascend:
+      enabled: true
+    theader:
+      enabled: true
+    metax:
+      enabled: true

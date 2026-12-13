@@ -1,0 +1,146 @@
+# 0004 — 厂商抽象契约
+
+> 这一篇是新厂商接入的**唯一依据**。写完适配器再看 [0006 接入清单](0006-adding-a-vendor.md)。
+
+## 1. 契约全景
+
+```
+                  ┌──────────────────────────────┐
+                  │         Vendor               │
+                  │  ID / Match / Capabilities   │
+                  │  Enumerate / Labels / Collect│
+                  └──────┬───────────────┬───────┘
+                         │               │
+              ┌──────────▼──────┐  ┌─────▼──────────┐
+              │ DriverProvider  │  │ RuntimeProvider │
+              │ Validate        │  │ Required        │
+              │ Install(可选)    │  │ Detect / Ensure │
+              └─────────────────┘  └─────────────────┘
+                         │
+              ┌──────────▼──────────────┐
+              │ PartitionProvider(可选)  │
+              │ MIG / vGPU / slicing     │
+              └──────────────────────────┘
+```
+
+`Vendor` 是必须实现的；`PartitionProvider` 通过类型断言探测。
+
+## 2. 数据结构
+
+```go
+type ID string   // "nvidia" | "amd" | "theader" | "metax" | "ascend"
+
+type Device struct {
+    Vendor    ID
+    UUID      string   // vendor-native UUID；缺失时用 BDF
+    BDF       string   // 0000:3b:00.0
+    Index     int      // 厂商内部序号，仅用于展示
+    Model     string   // A100 / MI300X / 910B / M890P
+    MemoryMiB int
+    NUMA      int      // -1 = 未知
+    Health    Health   // Healthy | Degraded | Unhealthy | Unknown
+    Reason    string   // 健康判定的具体原因
+    DevNodes  []string // 注入容器时需要的 /dev 路径（厂商负责给出完整集合）
+    Mounts    []Mount  // 驱动库等非设备节点挂载（NVIDIA 需要，平头哥不需要）
+    Envs      map[string]string // 厂商约定的可见设备变量
+    Capabilities Capabilities
+    Labels    map[string]string // 厂商专有标签
+}
+```
+
+关键约定：
+
+- **`DevNodes` 必须包含共享控制节点**（如 NVIDIA 的 `/dev/nvidiactl`、平头哥的 `/dev/alixpu`）。适配器给全，设备插件不补。因为"哪些共享节点是必需的"只有厂商知道。
+- **`Health=Unknown` 不参与分配**。适配器无法确认时必须报 Unknown，不能默认 Healthy。
+- **`UUID` 必须节点内唯一且重启后稳定**。BDF 在 PCI 重枚举时可能变，但仍是比"序号"更好的兜底。
+
+## 3. 能力矩阵
+
+```go
+type Capabilities struct {
+    NeedsRuntimeHook bool     // 注入驱动库/改 OCI spec 才能用
+    CDI              bool     // 支持 CDI spec 注入
+    MIG              bool     // 硬件分区
+    Slicing          bool     // 软件切分（时间片/显存配额）
+    Metrics          bool     // 有可采集的设备指标
+    Topology         bool     // 能给出互连/NUMA 拓扑
+    SharedControl    bool     // 有全卡共享的控制设备节点
+}
+```
+
+当前实现值：
+
+| 厂商 | NeedsRuntimeHook | CDI | MIG | Slicing | Metrics | Topology | SharedControl |
+|---|---|---|---|---|---|---|---|
+| nvidia | ✅ | ✅ | ✅（A100+） | ⚠️ vGPU（未实现） | ✅ DCGM | ✅ NVLink/NUMA | ✅ `/dev/nvidiactl` |
+| amd | ❌ | ⚠️（ROCm 可选） | ❌ | ❌ | ✅ | ✅ XGMI/NUMA | ❌ |
+| theader | ❌ | ❌ | ⚠️（仅 810E/610E 支持，本实现不启用） | ❌ | ✅ ppu-smi | ⚠️ 仅 NUMA | ✅ `/dev/alixpu`、`/dev/alixpu_ctl` |
+| metax | ❌ | ❌ | ❌ | ⚠️（厂商 SDK 支持） | ⚠️ | ❌ | ⚠️ |
+| ascend | ✅ | ❌ | ❌ | ❌ | ⚠️ `npu-smi` | ⚠️ HCCS | ✅ `/dev/davinci_manager` |
+
+`⚠️` = 硬件/驱动或本实现未覆盖，Profile 里如实写 false/未验证，**不许写 true 然后靠运行时报错**。
+
+## 4. 错误语义
+
+```go
+var (
+    ErrUnsupported = errors.New("vendor: capability not supported")
+    ErrNotReady    = errors.New("vendor: hardware not ready")
+)
+```
+
+| 场景 | 返回 | 上层行为 |
+|---|---|---|
+| 能力不支持（如对 M890P 请求 MIG） | `ErrUnsupported` | 拒绝，Profile 标注，告警（用户错误） |
+| 硬件未就绪（驱动未加载） | `ErrNotReady` | 不注册该厂商设备，`ready=false`，节点 Condition 说明 |
+| 枚举内部错误（解析失败） | 包装后的 error | 该厂商本次跳过，保留上一次成功列表（避免抖动） |
+| 设备健康异常 | 不返回 error | `Device.Health=Unhealthy`，从 allocatable 中剔除 |
+
+**保留上一次列表**这条很关键：解析失败是瞬时的（`/proc` 读一半），如果直接清空，正在运行的 Pod 会被 kubelet 判为 `UnexpectedAdmissionError`。宁可短暂滞后，不可清空。
+
+## 5. 五个适配器的实现要点
+
+### nvidia
+
+- 匹配：PCI vendor `10de`，class `0300/0302`。
+- 枚举：`/proc/driver/nvidia/gpus/<bdf>/information` 取 `Model` 与 `GPU UUID`；设备节点按 minor 顺序映射 `/dev/nvidiaN`；必须包含 `/dev/nvidiactl`、`/dev/nvidia-uvm`、`/dev/nvidia-uvm-tools`。
+- 驱动：校验 `nvidia` 模块与 `nvidia-smi` 版本；`Install` 返回 `ErrUnsupported`（本构建不装驱动）。
+- 运行时：`nvidia-container-runtime` 必须在 containerd 的 runtime handler 列表里；`Ensure` 在 managed 模式下幂等追加，**不设默认 runtime**。
+
+### amd
+
+- 匹配：`1002`，class `0300/0380`。
+- 枚举：`/sys/class/drm/card*/device/` 取 `device`、`hwmon` 温度、`mem_info_vram_total`；设备节点 `/dev/kfd` + `/dev/dri/renderD<128+i>`。
+- 无 runtime hook：ROCm 容器只要设备节点与用户组，和 PPU 同构。
+- 指标：`amd_gpu_*` 通用名 + 可选 DCGM 别名。
+
+### theader（平头哥，主实现）
+
+- 匹配：`1ded`，class `0302`（放宽到 class 前缀 `03`）。
+- 枚举：`/proc/driver/alixpu/ppus/*/information` 取 UUID 与 `Device Minor`/`Device Major`，再用 `stat(2)` 的 rdev 与 `/dev/alixpu_ppu*` 交叉校验；Rdev 不匹配的卡报 `Unknown`。
+- 共享控制节点：`/dev/alixpu`、`/dev/alixpu_ctl` 必须存在，否则整机不上报。
+- 驱动：三模块（`alipci`/`alixpu`/`alixpu_peermem`）+ `/sys/module/alixpu/version`。
+- 指标：`ppu-smi --query-ppu` CSV，映射到 `DCGM_FI_DEV_*`（复用现成看板）。
+
+### metax（沐曦）
+
+- 匹配：**PCI vendor ID 未经核实**，代码里是 `0x9999` 占位并附 `// UNVERIFIED` 注释 + 启动时打印告警。上线前必须 `lspci -nn | grep -i metax` 核对。
+- 枚举：`/dev/mxcd` + `/sys/class/drm/card*`；型号从 `mx-smi` 或 sysfs `device` 推断。
+- 能力：Slicing 标 false（未实现），MIG false。
+
+### ascend（昇腾）
+
+- 匹配：`19e5`。
+- 枚举：`/dev/davinci0..N`；共享节点 `/dev/davinci_manager`、`/dev/devmm_svm`、`/dev/hisi_hdc`。
+- 运行时：**必须** `ascend-docker-runtime`（NeedsRuntimeHook=true），否则容器内看不到 `libascend*`。
+- 资源：统一资源 + 原生 `huawei.com/Ascend910`（昇腾生态普遍硬编码该资源名，建议开别名）。
+
+## 6. 为什么适配器不 import client-go
+
+三条理由：
+
+1. 可测试：适配器用 fixture 目录就能跑，不需要 envtest/kind。
+2. 可复用：`ppu-doctor`、安装前检查脚本可以直接调同一个适配器。
+3. 防泄漏：一旦适配器能访问 API，就会有人写"读 Node 标签决定枚举什么"，厂商逻辑与集群状态纠缠，再也没法单独验证。
+
+需要集群信息怎么办？由 `NodeContext` 显式传入（节点名、标签子集、facts），而不是让适配器自己去查。

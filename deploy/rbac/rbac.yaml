@@ -1,0 +1,237 @@
+# Four service accounts, because the privilege levels differ by an order of
+# magnitude and mixing them is how operators become security incidents.
+#
+#   accelerator-operator : control plane. Manages DaemonSets/Jobs/Services/
+#                          ConfigMaps/NodeFeatureRules. Never touches a host.
+#   accelerator-agent    : node plane DaemonSet. Reads /dev, /sys, /proc via
+#                          hostPath (which RBAC does not govern at all) and needs
+#                          exactly three API permissions: patch its own Node,
+#                          patch its own profile status, read the policy.
+#   accelerator-labeler  : same as the agent, but only Nodes. Kept separate so a
+#                          bug in device-plugin code cannot reach node labels
+#                          through a shared token.
+#   accelerator-webhook  : read-only on the policy. It must never gain write
+#                          access: an admission webhook with write access to
+#                          nodes is a cluster-wide denial-of-service primitive.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: accelerator-operator
+  namespace: accelerator-system
+  labels:
+    app.kubernetes.io/part-of: universal-gpu-operator
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: accelerator-agent
+  namespace: accelerator-system
+  labels:
+    app.kubernetes.io/part-of: universal-gpu-operator
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: accelerator-labeler
+  namespace: accelerator-system
+  labels:
+    app.kubernetes.io/part-of: universal-gpu-operator
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: accelerator-webhook
+  namespace: accelerator-system
+  labels:
+    app.kubernetes.io/part-of: universal-gpu-operator
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: accelerator-operator
+  labels:
+    app.kubernetes.io/part-of: universal-gpu-operator
+rules:
+  - apiGroups: ["accelerator.example.com"]
+    resources: ["acceleratorclusterpolicies"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["accelerator.example.com"]
+    resources: ["acceleratorclusterpolicies/status"]
+    verbs: ["get", "update", "patch"]
+    # Profiles are read-only for the control plane: the agent owns the content,
+    # the controller aggregates it. Granting write would create two writers for
+    # one status subresource and endless conflict retries.
+  - apiGroups: ["accelerator.example.com"]
+    resources: ["acceleratornodeprofiles"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["daemonsets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["services", "configmaps"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+  - apiGroups: ["nfd.k8s.io", "nfd.k8s-sigs.io"]
+    resources: ["nodefeaturerules"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: accelerator-operator
+  labels:
+    app.kubernetes.io/part-of: universal-gpu-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: accelerator-operator
+subjects:
+  - kind: ServiceAccount
+    name: accelerator-operator
+    namespace: accelerator-system
+---
+# The node agent's whole API surface. `nodes patch` cannot be scoped to a single
+# object — Kubernetes has no per-object RBAC — so this role is cluster-wide by
+# necessity. The mitigation is in the code: merge patches only, only keys under
+# accelerator.com/, never a full update.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: accelerator-agent
+  labels:
+    app.kubernetes.io/part-of: universal-gpu-operator
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: [""]
+    resources: ["nodes/status"]
+    verbs: ["get", "patch"]
+  - apiGroups: ["accelerator.example.com"]
+    resources: ["acceleratornodeprofiles"]
+    verbs: ["get", "list", "watch", "create"]
+  - apiGroups: ["accelerator.example.com"]
+    resources: ["acceleratornodeprofiles/status"]
+    verbs: ["get", "patch", "update"]
+  - apiGroups: ["accelerator.example.com"]
+    resources: ["acceleratorclusterpolicies"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: accelerator-agent
+  labels:
+    app.kubernetes.io/part-of: universal-gpu-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: accelerator-agent
+subjects:
+  - kind: ServiceAccount
+    name: accelerator-agent
+    namespace: accelerator-system
+---
+# The labeler runs on every node including nodes with no accelerator, so it must
+# not be able to read profiles cluster-wide: it has no reason to know what other
+# nodes contain.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: accelerator-labeler
+  labels:
+    app.kubernetes.io/part-of: universal-gpu-operator
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: ["accelerator.example.com"]
+    resources: ["acceleratorclusterpolicies"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: accelerator-labeler
+  labels:
+    app.kubernetes.io/part-of: universal-gpu-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: accelerator-labeler
+subjects:
+  - kind: ServiceAccount
+    name: accelerator-labeler
+    namespace: accelerator-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: accelerator-webhook
+  labels:
+    app.kubernetes.io/part-of: universal-gpu-operator
+rules:
+  - apiGroups: ["accelerator.example.com"]
+    resources: ["acceleratorclusterpolicies"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: accelerator-webhook
+  labels:
+    app.kubernetes.io/part-of: universal-gpu-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: accelerator-webhook
+subjects:
+  - kind: ServiceAccount
+    name: accelerator-webhook
+    namespace: accelerator-system
+---
+# The agent and labeler live in accelerator-system and read their own images'
+# pull secrets; nothing else. Separate role from the cluster role so the
+# namespace-scoped grants are visible in one place.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: accelerator-agent-namespace
+  namespace: accelerator-system
+  labels:
+    app.kubernetes.io/part-of: universal-gpu-operator
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: accelerator-agent-namespace
+  namespace: accelerator-system
+  labels:
+    app.kubernetes.io/part-of: universal-gpu-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: accelerator-agent-namespace
+subjects:
+  - kind: ServiceAccount
+    name: accelerator-agent
+    namespace: accelerator-system
+  - kind: ServiceAccount
+    name: accelerator-labeler
+    namespace: accelerator-system

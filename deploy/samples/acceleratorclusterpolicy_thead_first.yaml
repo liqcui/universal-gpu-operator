@@ -1,0 +1,49 @@
+# T-Head-first policy: the shape this project is actually deployed in today.
+#
+# One PPU node pool plus whatever NVIDIA/AMD cards happen to be in the same
+# cluster. The point of the exercise is that the PPU path is not a special case in
+# the code — it is the same eight components driven by the same policy object.
+apiVersion: accelerator.example.com/v1alpha1
+kind: AcceleratorClusterPolicy
+metadata:
+  name: cluster
+spec:
+  unifiedResource: accelerator.com/gpu
+
+  driver:
+    mode: validate
+    minVersions:
+      # Below this the /proc/driver/alixpu/ppus layout changed and the agent's
+      # procfs parser reads garbage rather than failing loudly, so the version is
+      # checked before enumeration instead of after.
+      theader: "2.3.0"
+      nvidia: "535.0.0"
+
+  runtime:
+    mode: validate
+
+  scheduling:
+    # On, because a heterogeneous cluster where a 2-card pod lands one card on
+    # each NUMA node is measurably slower and nobody notices until the benchmark.
+    enabled: true
+    preferNUMA: true
+    preferSameVendor: true
+
+  components:
+    validator:
+      state: enabled
+
+  vendors:
+    theader:
+      enabled: true
+    nvidia:
+      enabled: true
+    # Explicitly off: this cluster has no AMD or Ascend hardware, and a disabled
+    # vendor costs nothing at runtime (the adapter is never enumerated) while a
+    # mis-detected one produces confusing profile entries.
+    amd:
+      enabled: false
+    ascend:
+      enabled: false
+    metax:
+      enabled: false

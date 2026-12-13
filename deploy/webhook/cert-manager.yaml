@@ -1,0 +1,67 @@
+# Optional: let cert-manager own the webhook serving certificate.
+#
+# Why this is a separate file instead of part of `kubectl apply -k deploy/`:
+# cert-manager is a cluster-wide dependency. Putting it in the base install means
+# an air-gapped cluster must mirror cert-manager before the GPU operator can be
+# installed at all — a strictly worse trade than "run gen-certs.sh once, or apply
+# this file if you already have cert-manager".
+#
+# Chain: SelfSigned Issuer -> CA Certificate -> CA Issuer -> serving Certificate.
+# A self-signed *leaf* would also work, but then every rotation needs caBundle
+# re-pasted by hand; with a CA the injector only has to watch one Secret.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: accelerator-webhook-selfsigned
+  namespace: accelerator-system
+spec:
+  selfSigned: {}
+---
+# The CA. isCA + a long duration on purpose: this cert signs serving certs, it is
+# not served itself.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: accelerator-webhook-ca
+  namespace: accelerator-system
+spec:
+  isCA: true
+  commonName: accelerator-webhook-ca
+  secretName: accelerator-webhook-ca
+  duration: 8760h
+  renewBefore: 720h
+  issuerRef:
+    name: accelerator-webhook-selfsigned
+    kind: Issuer
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: accelerator-webhook-ca
+  namespace: accelerator-system
+spec:
+  ca:
+    # Signs with the secret above; cert-manager keeps them in sync.
+    secretName: accelerator-webhook-ca
+---
+# The serving cert. dnsNames must match the URL the API server calls, otherwise
+# admission fails with "x509: certificate is valid for ...".
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: accelerator-webhook-cert
+  namespace: accelerator-system
+spec:
+  secretName: accelerator-webhook-cert
+  dnsNames:
+    - accelerator-webhook.accelerator-system.svc
+    - accelerator-webhook.accelerator-system.svc.cluster.local
+  duration: 2160h
+  renewBefore: 720h
+  issuerRef:
+    name: accelerator-webhook-ca
+    kind: Issuer
+# After applying this file, annotate the webhook so the CA injector fills caBundle:
+#
+#   kubectl annotate mutatingwebhookconfiguration accelerator-pod-rewrite \
+#     cert-manager.io/inject-ca-from=accelerator-system/accelerator-webhook-cert

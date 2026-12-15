@@ -22,8 +22,17 @@ spec:
     validator: busybox:1.36
 
   compatibility:
-    # Off: one resource name, one source of truth for capacity. See ADR-0001.
-    publishNativeResources: false
+    # native (默认): 每个厂商报自己的资源名，工作负载按资源名天然选厂商/SKU。
+    #   nvidia.com/gpu / amd.com/gpu / huawei.com/Ascend910 /
+    #   alibabacloud.com/ppu / gpu.intel.com/{i915,xe} / metax-tech.com/gpu
+    # unified: 只报 accelerator.com/gpu（跨厂商聚合，会丢掉厂商/型号语义，
+    #   仅用于确实需要"任意加速卡"的场景）。
+    #
+    # 两种模式都不会给同一张卡报两个名字——那会让 kubelet 记两份容量，
+    # 两个 Pod 各要一个名字就可能拿到同一张卡。见 ADR-0001。
+    mode: native
+    # 仅在 mode=unified 下有效：准入时把原生名改写成统一名。
+    rewriteAliases: false
 
   driver:
     mode: validate

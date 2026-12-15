@@ -8,8 +8,9 @@ import (
 
 	accelv1 "github.com/liqcui/universal-gpu-operator/api/v1alpha1"
 	"github.com/liqcui/universal-gpu-operator/pkg/resource"
-	// The default alias table is built from the compile-time registry, so the test
-	// binary must link the adapters exactly as cmd/manager does.
+	// The alias table and the "does this pod want a card" set are built from the
+	// compile-time registry, so the test binary must link the adapters exactly as
+	// cmd/manager does.
 	_ "github.com/liqcui/universal-gpu-operator/pkg/vendors/all"
 )
 
@@ -24,16 +25,49 @@ func podWith(limits map[corev1.ResourceName]string) *corev1.Pod {
 	}}}}
 }
 
-func policy(aliases map[string]string) *accelv1.AcceleratorClusterPolicy {
+// nativePolicy is the default: vendor resource names, no rewriting.
+func nativePolicy() *accelv1.AcceleratorClusterPolicy {
+	return &accelv1.AcceleratorClusterPolicy{}
+}
+
+// unifiedPolicy opts into the unified model, optionally with the admission rewrite.
+func unifiedPolicy(rewrite bool, aliases map[string]string) *accelv1.AcceleratorClusterPolicy {
 	p := &accelv1.AcceleratorClusterPolicy{}
+	p.Spec.Compatibility.Mode = accelv1.ResourceModeUnified
+	p.Spec.Compatibility.RewriteAliases = rewrite
 	p.Spec.Compatibility.Aliases = aliases
 	return p
 }
 
-// The single most dangerous thing this webhook can do is double-count. A pod that
-// asks for one native card and one unified card wants one card; summing them to
-// two is how a cluster silently runs out of capacity while the scheduler insists
-// it is fine.
+// The native-first model is the default for a reason: rewriting nvidia.com/gpu into
+// accelerator.com/gpu would silently move an NVIDIA-pinned workload onto whatever
+// hardware the unified resource happens to offer. Native mode must therefore be a
+// no-op, even though the alias table is fully known.
+func TestNativeModeDoesNotRewrite(t *testing.T) {
+	h := &Handler{}
+	pod := podWith(map[corev1.ResourceName]string{"nvidia.com/gpu": "1"})
+
+	if h.rewriteResources(pod, nativePolicy(), resource.Unified) {
+		t.Fatal("native mode must not rewrite nvidia.com/gpu: the name is the hardware contract")
+	}
+	if _, ok := pod.Spec.Containers[0].Resources.Limits["nvidia.com/gpu"]; !ok {
+		t.Fatal("the native resource name was modified in native mode")
+	}
+}
+
+// Unified mode without the rewrite is legal (migrate by editing manifests), it just
+// does not translate anything automatically.
+func TestUnifiedModeWithoutRewriteIsNoOp(t *testing.T) {
+	h := &Handler{}
+	pod := podWith(map[corev1.ResourceName]string{"nvidia.com/gpu": "1"})
+
+	if h.rewriteResources(pod, unifiedPolicy(false, nil), resource.Unified) {
+		t.Fatal("rewriteAliases=false must not rewrite")
+	}
+}
+
+// The single most dangerous thing the rewrite can do is double-count. A pod that
+// asks for one native card and one unified card wants one card.
 func TestRewriteMergesByMaxNotSum(t *testing.T) {
 	h := &Handler{}
 	pod := podWith(map[corev1.ResourceName]string{
@@ -43,8 +77,8 @@ func TestRewriteMergesByMaxNotSum(t *testing.T) {
 		corev1.ResourceMemory: "1Gi",
 	})
 
-	if !h.rewriteResources(pod, policy(nil), resource.Unified) {
-		t.Fatal("want a rewrite")
+	if !h.rewriteResources(pod, unifiedPolicy(true, nil), resource.Unified) {
+		t.Fatal("want a rewrite in unified mode with rewriteAliases=true")
 	}
 
 	got := pod.Spec.Containers[0].Resources.Limits
@@ -64,16 +98,19 @@ func TestRewriteMergesByMaxNotSum(t *testing.T) {
 	}
 }
 
-func TestRewriteNativeOnly(t *testing.T) {
+// The alias table is the registry's, not the webhook's: every name any adapter
+// declares must be rewritable, including Intel's two KMD names.
+func TestRewriteCoversEveryRegisteredNativeName(t *testing.T) {
 	h := &Handler{}
-	pod := podWith(map[corev1.ResourceName]string{"alibabacloud.com/ppu": "2"})
-
-	if !h.rewriteResources(pod, policy(nil), resource.Unified) {
-		t.Fatal("want a rewrite")
-	}
-	got := pod.Spec.Containers[0].Resources.Limits
-	if q := got[corev1.ResourceName(resource.Unified)]; q.Value() != 2 {
-		t.Errorf("want unified=2, got %d", q.Value())
+	for _, native := range []string{"nvidia.com/gpu", "amd.com/gpu", "huawei.com/Ascend910", "alibabacloud.com/ppu", "gpu.intel.com/i915", "gpu.intel.com/xe", "metax-tech.com/gpu"} {
+		pod := podWith(map[corev1.ResourceName]string{corev1.ResourceName(native): "2"})
+		if !h.rewriteResources(pod, unifiedPolicy(true, nil), resource.Unified) {
+			t.Errorf("native name %q is not in the rewrite table", native)
+			continue
+		}
+		if q := pod.Spec.Containers[0].Resources.Limits[corev1.ResourceName(resource.Unified)]; q.Value() != 2 {
+			t.Errorf("%q was not rewritten to unified=2", native)
+		}
 	}
 }
 
@@ -83,7 +120,7 @@ func TestNoRewriteWhenNothingRequested(t *testing.T) {
 	h := &Handler{}
 	pod := podWith(map[corev1.ResourceName]string{corev1.ResourceCPU: "1"})
 
-	if h.rewriteResources(pod, policy(nil), resource.Unified) {
+	if h.rewriteResources(pod, unifiedPolicy(true, nil), resource.Unified) {
 		t.Fatal("want no rewrite")
 	}
 	if len(pod.Annotations) != 0 {
@@ -91,14 +128,13 @@ func TestNoRewriteWhenNothingRequested(t *testing.T) {
 	}
 }
 
-// A policy that defines its own alias table overrides the built-in one, so a
-// vendor with a non-standard resource name (or a renamed CRD-era name) works
-// without a code change.
+// A policy that defines its own alias table overrides the registry one, so a vendor
+// with a non-standard resource name works without a code change.
 func TestCustomAliasesOverrideDefaults(t *testing.T) {
 	h := &Handler{}
 	pod := podWith(map[corev1.ResourceName]string{"acme.com/npu": "8"})
 
-	custom := policy(map[string]string{"acme.com/npu": resource.Unified})
+	custom := unifiedPolicy(true, map[string]string{"acme.com/npu": resource.Unified})
 	if !h.rewriteResources(pod, custom, resource.Unified) {
 		t.Fatal("want a rewrite with the custom alias table")
 	}
@@ -106,7 +142,7 @@ func TestCustomAliasesOverrideDefaults(t *testing.T) {
 	// With the default table the same pod is left alone, proving the override is
 	// what did the work.
 	other := podWith(map[corev1.ResourceName]string{"acme.com/npu": "8"})
-	if h.rewriteResources(other, policy(nil), resource.Unified) {
+	if h.rewriteResources(other, unifiedPolicy(true, nil), resource.Unified) {
 		t.Error("default table must not know acme.com/npu")
 	}
 }
@@ -122,11 +158,31 @@ func TestRewriteCoversInitContainers(t *testing.T) {
 		}},
 	}}
 
-	if !h.rewriteResources(pod, policy(nil), resource.Unified) {
+	if !h.rewriteResources(pod, unifiedPolicy(true, nil), resource.Unified) {
 		t.Fatal("want a rewrite for an init container request")
 	}
 	if _, still := pod.Spec.InitContainers[0].Resources.Limits["amd.com/gpu"]; still {
 		t.Error("init container still requests the native name")
+	}
+}
+
+// Requests-only pods are rewritten too. Checking only Limits (the earlier
+// behaviour) left `requests: nvidia.com/gpu` untranslated, and the pod then failed
+// to schedule with an "unsupported resource" the operator claimed to support.
+func TestRewriteCoversRequestsOnly(t *testing.T) {
+	h := &Handler{}
+	pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+		Name: "main",
+		Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+			corev1.ResourceName("nvidia.com/gpu"): apiresource.MustParse("1"),
+		}},
+	}}}}
+
+	if !h.rewriteResources(pod, unifiedPolicy(true, nil), resource.Unified) {
+		t.Fatal("want a rewrite for a requests-only pod")
+	}
+	if _, still := pod.Spec.Containers[0].Resources.Requests["nvidia.com/gpu"]; still {
+		t.Error("requests still carry the native name")
 	}
 }
 
@@ -137,7 +193,7 @@ func TestInjectToleration(t *testing.T) {
 	h := &Handler{}
 	pod := podWith(map[corev1.ResourceName]string{resource.Unified: "1"})
 
-	if !h.injectToleration(pod, resource.Unified) {
+	if !h.injectToleration(pod, acceleratorResourceNames(resource.Unified)) {
 		t.Fatal("want a toleration")
 	}
 	if len(pod.Spec.Tolerations) != 1 || pod.Spec.Tolerations[0].Key != resource.LabelDedicated {
@@ -149,7 +205,7 @@ func TestInjectToleration(t *testing.T) {
 
 	// Idempotent: a re-admission (or a pod that already carries it) must not
 	// accumulate tolerations.
-	if h.injectToleration(pod, resource.Unified) {
+	if h.injectToleration(pod, acceleratorResourceNames(resource.Unified)) {
 		t.Error("want no second injection")
 	}
 	if len(pod.Spec.Tolerations) != 1 {
@@ -157,10 +213,24 @@ func TestInjectToleration(t *testing.T) {
 	}
 }
 
+// In native mode a GPU pod never mentions the unified resource, so the
+// "does this pod want a card" check must know the native names too.
+func TestTolerationForNativeResourcePod(t *testing.T) {
+	h := &Handler{}
+	pod := podWith(map[corev1.ResourceName]string{"alibabacloud.com/ppu": "1"})
+
+	if !h.injectToleration(pod, acceleratorResourceNames(resource.Unified)) {
+		t.Fatal("a pod asking for a PPU is an accelerator pod")
+	}
+	if len(pod.Spec.Tolerations) != 1 {
+		t.Fatalf("want 1 toleration, got %d", len(pod.Spec.Tolerations))
+	}
+}
+
 func TestNoTolerationForNonAcceleratorPod(t *testing.T) {
 	h := &Handler{}
 	pod := podWith(map[corev1.ResourceName]string{corev1.ResourceCPU: "1"})
-	if h.injectToleration(pod, resource.Unified) {
+	if h.injectToleration(pod, acceleratorResourceNames(resource.Unified)) {
 		t.Error("a CPU-only pod must not get an accelerator toleration")
 	}
 }

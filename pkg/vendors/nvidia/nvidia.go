@@ -22,6 +22,9 @@ import (
 
 const pciVendorID = "10de"
 
+// nativeResource is the resource name this card is advertised under in native mode.
+const nativeResource = "nvidia.com/gpu"
+
 // migCapable lists SKUs with hardware MIG. Anything else reports mig=false so a
 // caller asking for a MIG slice gets ErrUnsupported instead of a silent full card.
 var migCapable = map[string]bool{
@@ -100,11 +103,12 @@ func (a *Adapter) Enumerate(ctx context.Context, in vendors.EnumerateInput) ([]v
 	devices := make([]vendors.Device, 0, len(matched))
 	for i, p := range matched {
 		d := vendors.Device{
-			Vendor: vendors.NVIDIA,
-			BDF:    p.BDF,
-			Index:  i,
-			NUMA:   p.NUMANode,
-			Health: vendors.HealthHealthy,
+			Vendor:         vendors.NVIDIA,
+			NativeResource: nativeResource,
+			BDF:            p.BDF,
+			Index:          i,
+			NUMA:           p.NUMANode,
+			Health:         vendors.HealthHealthy,
 			Capabilities: vendors.Capabilities{
 				NeedsRuntimeHook: true,
 				MIG:              false,
@@ -179,7 +183,7 @@ func (a *Adapter) Enumerate(ctx context.Context, in vendors.EnumerateInput) ([]v
 func (a *Adapter) Labels(devices []vendors.Device) map[string]string { return map[string]string{} }
 
 // NativeResources implements vendors.NativeResourceProvider.
-func (a *Adapter) NativeResources() []string { return []string{"nvidia.com/gpu"} }
+func (a *Adapter) NativeResources() []string { return []string{nativeResource} }
 
 // PCIMatch implements vendors.MatchDescriber.
 func (a *Adapter) PCIMatch() vendors.PCIMatch {

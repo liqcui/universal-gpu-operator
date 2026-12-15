@@ -177,7 +177,7 @@ func TestScoreNode(t *testing.T) {
 func TestCapacityFallback(t *testing.T) {
 	n := &corev1.Node{}
 	n.Labels = map[string]string{resource.LabelCount: "6"}
-	if got := capacityOf(n); got != 6 {
+	if got := capacityOf(n, resource.Unified); got != 6 {
 		t.Fatalf("want capacity 6 from the count label, got %d", got)
 	}
 
@@ -186,7 +186,16 @@ func TestCapacityFallback(t *testing.T) {
 	n.Status.Allocatable = corev1.ResourceList{
 		corev1.ResourceName(resource.Unified): apiresource.MustParse("3"),
 	}
-	if got := capacityOf(n); got != 3 {
+	if got := capacityOf(n, resource.Unified); got != 3 {
 		t.Fatalf("want capacity 3 from allocatable, got %d", got)
+	}
+
+	// Native mode reads the vendor's own name; reading only the unified name made
+	// the extender believe every native-mode node had zero cards.
+	n.Status.Allocatable = corev1.ResourceList{
+		corev1.ResourceName("alibabacloud.com/ppu"): apiresource.MustParse("8"),
+	}
+	if got := capacityOf(n, "alibabacloud.com/ppu"); got != 8 {
+		t.Fatalf("want capacity 8 from the native resource name, got %d", got)
 	}
 }

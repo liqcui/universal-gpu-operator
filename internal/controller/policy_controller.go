@@ -250,14 +250,14 @@ func (r *PolicyReconciler) resolve(p *v1alpha1.AcceleratorClusterPolicy) resolve
 	}
 
 	return resolved{
-		namespace:     ns,
-		unified:       unified,
-		publishNative: p.Spec.Compatibility.PublishNativeResources,
-		agentImage:    imageOr(p.Spec.Images.Agent, r.AgentImage),
-		labelerImage:  imageOr(p.Spec.Images.NodeLabeler, r.LabelerImage),
-		validatorImg:  imageOr(p.Spec.Images.Validator, r.ValidatorImage),
-		policy:        p,
-		args:          args,
+		namespace:    ns,
+		unified:      unified,
+		resourceMode: string(resourceMode(p)),
+		agentImage:   imageOr(p.Spec.Images.Agent, r.AgentImage),
+		labelerImage: imageOr(p.Spec.Images.NodeLabeler, r.LabelerImage),
+		validatorImg: imageOr(p.Spec.Images.Validator, r.ValidatorImage),
+		policy:       p,
+		args:         args,
 	}
 }
 
@@ -292,6 +292,18 @@ func disabledVendors(p *v1alpha1.AcceleratorClusterPolicy) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// resourceMode resolves the resource-name model, defaulting to native.
+//
+// The default lives here rather than in the CRD schema so that an omitted field and
+// an explicit "native" behave identically in code review — and so that a future
+// default change is a one-line decision with a visible diff.
+func resourceMode(p *v1alpha1.AcceleratorClusterPolicy) v1alpha1.ResourceMode {
+	if p.Spec.Compatibility.Mode == v1alpha1.ResourceModeUnified {
+		return v1alpha1.ResourceModeUnified
+	}
+	return v1alpha1.ResourceModeNative
 }
 
 func aggregate(statuses []v1alpha1.ComponentStatus) (phase, reason, message string) {

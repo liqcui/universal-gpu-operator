@@ -1,16 +1,21 @@
-# Smoke test: does the unified resource actually reach a container?
+# 冒烟测试：统一资源是否真的到达了容器。
 #
-# Run after the policy reports Ready:
+# 运行（默认 native 模式）：
 #   kubectl apply -f deploy/samples/smoke-test.yaml
 #   kubectl -n accelerator-system wait --for=condition=Ready pod/smoke-accelerator --timeout=300s
 #   kubectl -n accelerator-system logs smoke-accelerator
 #   kubectl -n accelerator-system delete pod smoke-accelerator
 #
-# What "pass" looks like: the pod is scheduled at all (capacity was advertised),
-# /dev contains a device node the device plugin injected, and the container did
-# not need to be privileged. If the pod is Pending with "Insufficient
-# accelerator.com/gpu", the plugin is not registered — check the node labels first
-# (accelerator.com/device, accelerator.com/installed) before checking the plugin.
+# 注意：本样例按"平头哥优先"的部署写，请求的是平头哥的原生资源名
+# alibabacloud.com/ppu。换成 NVIDIA/AMD/昇腾/Intel 池时，把 limits 改成对应
+# 原生资源名即可（native 模式下资源名就是硬件契约，不做隐式改写）：
+#   nvidia.com/gpu / amd.com/gpu / huawei.com/Ascend910
+#   gpu.intel.com/i915 | gpu.intel.com/xe / metax-tech.com/gpu
+# 若集群是 unified 模式，则改成 accelerator.com/gpu: 1。
+#
+# 通过标准：Pod 能被调度（说明该资源名在节点上有容量）、/dev 里出现本厂商设备
+# 节点、容器不需要 privileged。如果 Pending 且提示 Insufficient，先查节点标签
+# （accelerator.com/device、installed、vendor、model）再看插件注册。
 apiVersion: v1
 kind: Pod
 metadata:
@@ -21,8 +26,6 @@ metadata:
     app.kubernetes.io/part-of: universal-gpu-operator
 spec:
   restartPolicy: Never
-  # The validator Job runs on accelerator.com/ready=true; the smoke test does not
-  # need that, it needs a node where the plugin registered.
   tolerations:
     - operator: Exists
   containers:
@@ -36,11 +39,72 @@ spec:
           echo "== visible devices =="
           ls -l /dev | grep -Ei 'nvidia|alixpu|davinci|kfd|mxcd|renderD' || echo "(no vendor node matched)"
           echo "== env injected by the plugin =="
-          env | grep -Ei 'visible_devices|CUDA_|ASCEND|PPU|MX_' || echo "(none)"
+          env | grep -Ei 'visible_devices|CUDA_|ASCEND|PPU|MX_|INTEL_' || echo "(none)"
           echo "smoke test passed"
       resources:
         limits:
-          accelerator.com/gpu: 1
+          # 平头哥原生资源名（native 模式下的调度契约）。
+          alibabacloud.com/ppu: 1
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+---
+# 模型/SKU 约束的两种写法（二选一，见 docs/architecture/0007）：
+#
+# 1) 硬约束：nodeSelector 打标签（推荐，调度器原生支持，无需 extender）
+apiVersion: v1
+kind: Pod
+metadata:
+  name: infer-model-pinned
+  namespace: accelerator-system
+spec:
+  restartPolicy: Never
+  nodeSelector:
+    accelerator.com/vendor: nvidia
+    accelerator.com/model: A100
+  containers:
+    - name: infer
+      image: busybox:1.36
+      command: ["/bin/sh", "-c", "echo 'runs only on NVIDIA A100 nodes'; sleep 5"]
+      resources:
+        limits:
+          nvidia.com/gpu: 1
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+---
+# 2) 让 extender 校验：注解声明约束，不写 nodeSelector。
+#    需要集群已启用 extender（deploy/scheduler/README.md），并且
+#    spec.scheduling.enabled=true。
+#
+#    accelerator.com/vendor: nvidia
+#    accelerator.com/model:  A100        # 逗号=OR，"A100*"=前缀匹配
+#
+#    extender 在 /filter 里把不匹配的节点剔除并给出原因，在 /prioritize 里为匹配
+#    的节点加分。适合"不想把集群池设计写进业务清单"的场景。
+apiVersion: v1
+kind: Pod
+metadata:
+  name: infer-model-annotated
+  namespace: accelerator-system
+  annotations:
+    accelerator.com/vendor: nvidia
+    accelerator.com/model: "A100*"
+spec:
+  restartPolicy: Never
+  tolerations:
+    - operator: Exists
+  containers:
+    - name: infer
+      image: busybox:1.36
+      command: ["/bin/sh", "-c", "echo 'vendor/model constraints checked by the extender'; sleep 5"]
+      resources:
+        limits:
+          nvidia.com/gpu: 1
       securityContext:
         allowPrivilegeEscalation: false
         readOnlyRootFilesystem: true

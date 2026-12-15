@@ -83,7 +83,7 @@ func (h *Handler) Handle(ctx context.Context, req admission.Request) admission.R
 	}
 
 	changed := h.rewriteResources(pod, policy, unified)
-	if h.injectToleration(pod, unified) {
+	if h.injectToleration(pod, acceleratorResourceNames(unified)) {
 		changed = true
 	}
 	if !changed {
@@ -97,12 +97,20 @@ func (h *Handler) Handle(ctx context.Context, req admission.Request) admission.R
 	return admission.PatchResponseFromRaw(req.Object.Raw, marshaled)
 }
 
-// rewriteResources maps native resource names onto the unified one.
+// rewriteResources maps native resource names onto the unified one — only when the
+// cluster is actually in unified mode.
 //
-// Semantics: the values are merged by max, not summed. A pod requesting one
-// nvidia.com/gpu and one accelerator.com/gpu wants one card, not two; summing is
-// how double-counting bugs start.
+// In native mode (the default) the vendor name *is* the contract: nvidia.com/gpu
+// advertises nvidia cards and nothing else. Rewriting it there would silently move
+// a workload onto different hardware than the one its manifest named, which is
+// exactly the mistake the native-first model exists to prevent.
+//
+// Semantics when it does run: values are merged by max, not summed. A pod asking
+// for one nvidia.com/gpu and one accelerator.com/gpu wants one card, not two.
 func (h *Handler) rewriteResources(pod *corev1.Pod, policy *accelv1.AcceleratorClusterPolicy, unified string) bool {
+	if !rewriteEnabled(policy) {
+		return false
+	}
 	aliases := policy.Spec.Compatibility.Aliases
 	if len(aliases) == 0 {
 		aliases = defaultAliases()
@@ -122,6 +130,18 @@ func (h *Handler) rewriteResources(pod *corev1.Pod, policy *accelv1.AcceleratorC
 	}
 	pod.Annotations[markedRequest] = "native resource names mapped to " + unified
 	return true
+}
+
+// rewriteEnabled is true only when the policy asks for unified resources *and*
+// accepts the admission rewrite. Opting into unified mode without the rewrite is
+// legal (a cluster may migrate by editing manifests), it just does not translate
+// anything automatically.
+func rewriteEnabled(policy *accelv1.AcceleratorClusterPolicy) bool {
+	if policy == nil {
+		return false
+	}
+	return policy.Spec.Compatibility.Mode == accelv1.ResourceModeUnified &&
+		policy.Spec.Compatibility.RewriteAliases
 }
 
 func rewriteContainer(c *corev1.Container, aliases map[string]string, unified string) {
@@ -179,8 +199,12 @@ func needsRewrite(pod *corev1.Pod, aliases map[string]string, unified string) bo
 // injectToleration adds the dedicated-node toleration when the pod asks for an
 // accelerator. Only the toleration is injected; no nodeSelector is added because
 // that decision belongs to the scheduler (and to the cluster's pool design).
-func (h *Handler) injectToleration(pod *corev1.Pod, unified string) bool {
-	if !requestsAccelerator(pod, unified) {
+//
+// The check covers every resource name this build knows — unified plus each
+// adapter's native names — because in native mode a GPU pod never mentions the
+// unified name at all.
+func (h *Handler) injectToleration(pod *corev1.Pod, resources map[string]bool) bool {
+	if !requestsAccelerator(pod, resources) {
 		return false
 	}
 	for _, t := range pod.Spec.Tolerations {
@@ -196,13 +220,28 @@ func (h *Handler) injectToleration(pod *corev1.Pod, unified string) bool {
 	return true
 }
 
-func requestsAccelerator(pod *corev1.Pod, unified string) bool {
-	for _, c := range pod.Spec.Containers {
-		if q, ok := c.Resources.Limits[corev1.ResourceName(unified)]; ok && q.Value() > 0 {
-			return true
+func requestsAccelerator(pod *corev1.Pod, resources map[string]bool) bool {
+	containers := append([]corev1.Container{}, pod.Spec.Containers...)
+	containers = append(containers, pod.Spec.InitContainers...)
+	for _, c := range containers {
+		for name := range resources {
+			if q, ok := c.Resources.Limits[corev1.ResourceName(name)]; ok && q.Value() > 0 {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+// acceleratorResourceNames is the set of names that mean "this pod wants a card".
+func acceleratorResourceNames(unified string) map[string]bool {
+	out := map[string]bool{unified: true, resource.Unified: true}
+	for _, names := range vendors.NativeResources() {
+		for _, n := range names {
+			out[n] = true
+		}
+	}
+	return out
 }
 
 func defaultAliases() map[string]string {

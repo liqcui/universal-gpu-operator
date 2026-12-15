@@ -30,6 +30,11 @@ const (
 	pciVendorID = "1ded"
 	pciClass    = "0302"
 
+	// nativeResource is the resource name a card is advertised under in native
+	// mode. The vendor-native name is what an inference service pins to, so it is
+	// the default rather than the unified resource.
+	nativeResource = "alibabacloud.com/ppu"
+
 	baseNode = "alixpu"
 	ctlNode  = "alixpu_ctl"
 )
@@ -132,12 +137,13 @@ func (a *Adapter) Enumerate(ctx context.Context, in vendors.EnumerateInput) ([]v
 	devices := make([]vendors.Device, 0, len(entries))
 	for i, e := range entries {
 		d := vendors.Device{
-			Vendor: vendors.THead,
-			BDF:    e.bdf,
-			Index:  i,
-			Model:  e.model,
-			NUMA:   -1,
-			Health: vendors.HealthHealthy,
+			Vendor:         vendors.THead,
+			NativeResource: nativeResource,
+			BDF:            e.bdf,
+			Index:          i,
+			Model:          e.model,
+			NUMA:           -1,
+			Health:         vendors.HealthHealthy,
 			DevNodes: []string{
 				base,
 				ctl,
@@ -178,7 +184,7 @@ func (a *Adapter) Labels(devices []vendors.Device) map[string]string {
 }
 
 // NativeResources implements vendors.NativeResourceProvider.
-func (a *Adapter) NativeResources() []string { return []string{"alibabacloud.com/ppu"} }
+func (a *Adapter) NativeResources() []string { return []string{nativeResource} }
 
 // PCIMatch implements vendors.MatchDescriber.
 func (a *Adapter) PCIMatch() vendors.PCIMatch {

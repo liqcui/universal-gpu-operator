@@ -92,7 +92,8 @@ import _ "github.com/liqcui/universal-gpu-operator/pkg/vendors/foo"
 核心代码不保存任何厂商名单，所以适配器必须自己说清楚两件事：
 
 ```go
-// 生态里已有的资源名（迁移期别名用）。可返回多个：Intel 一家就有两个。
+// 生态里已有的资源名（候选集）。可返回多个：Intel 一家就有两个（i915/xe）。
+// 具体某张卡用哪个名字由 Device.NativeResource 决定。
 func (a *Adapter) NativeResources() []string {
     return []string{"foo.com/gpu"}
 }

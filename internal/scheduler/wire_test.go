@@ -14,6 +14,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/liqcui/universal-gpu-operator/pkg/resource"
+	// The extender resolves "which names mean a card" and the alias table from the
+	// compile-time registry, so the test binary must link the adapters.
+	_ "github.com/liqcui/universal-gpu-operator/pkg/vendors/all"
 )
 
 // realPrioritizeBody is the shape kube-scheduler actually posts: `nodes` is a
@@ -139,14 +142,92 @@ func TestFilterKeepsPodsThatDoNotRequestAccelerators(t *testing.T) {
 	}
 }
 
-func TestRequestedCardsSumsContainers(t *testing.T) {
+func TestRequestedAcceleratorSumsContainers(t *testing.T) {
 	pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{
 		{Name: "a", Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
-			corev1.ResourceName(resource.Unified): apiresource.MustParse("2")}}},
+			corev1.ResourceName("nvidia.com/gpu"): apiresource.MustParse("2")}}},
 		{Name: "b", Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
-			corev1.ResourceName(resource.Unified): apiresource.MustParse("3")}}},
+			corev1.ResourceName("nvidia.com/gpu"): apiresource.MustParse("3")}}},
 	}}}
-	if got := requestedCards(pod); got != 5 {
+	name, got := requestedAccelerator(pod)
+	if name != "nvidia.com/gpu" {
+		t.Fatalf("want the native resource name, got %q", name)
+	}
+	if got != 5 {
 		t.Fatalf("want 5 (sum over containers), got %d", got)
+	}
+}
+
+// A pod that names a vendor or a model must not be scheduled onto a node that does
+// not match: for a heterogeneous fleet this is the difference between "the job ran
+// slower" and "the job cannot see the device at all".
+func TestFilterEnforcesModelAndVendorConstraints(t *testing.T) {
+	e := New(nil, Options{})
+	body := `{
+	  "Pod": {"metadata":{"name":"infer","annotations":{
+	     "accelerator.com/vendor":"nvidia",
+	     "accelerator.com/model":"A100*"}},
+	          "spec":{"containers":[{"name":"c","resources":{"limits":{"nvidia.com/gpu":"1"}}}]}},
+	  "Nodes": {"items":[
+	    {"metadata":{"name":"nvidia-a100","labels":{"accelerator.com/vendor":"nvidia","accelerator.com/model":"A100-SXM4-80GB"}},
+	     "status":{"allocatable":{"nvidia.com/gpu":"8"}}},
+	    {"metadata":{"name":"nvidia-h100","labels":{"accelerator.com/vendor":"nvidia","accelerator.com/model":"H100"}},
+	     "status":{"allocatable":{"nvidia.com/gpu":"8"}}},
+	    {"metadata":{"name":"ppu-1","labels":{"accelerator.com/vendor":"theader","accelerator.com/model":"M890P"}},
+	     "status":{"allocatable":{"alibabacloud.com/ppu":"8"}}}
+	  ]}}`
+
+	rec := postJSON(t, e.handleFilter, body)
+	var res extenderv1.ExtenderFilterResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if res.Nodes == nil || len(res.Nodes.Items) != 1 || res.Nodes.Items[0].Name != "nvidia-a100" {
+		t.Fatalf("want only the A100 node kept, got %+v", res.Nodes)
+	}
+	if res.FailedNodes["nvidia-h100"] == "" || res.FailedNodes["ppu-1"] == "" {
+		t.Fatalf("a filtered node must carry a reason, got %+v", res.FailedNodes)
+	}
+}
+
+// "unknown" is not "compatible": if the node does not report a model and the pod
+// demands one, the node must be rejected rather than guessed to be fine.
+func TestFilterRejectsNodeWithUnknownModel(t *testing.T) {
+	e := New(nil, Options{})
+	body := `{"Pod":{"metadata":{"annotations":{"accelerator.com/model":"H100"}},
+	          "spec":{"containers":[{"name":"c","resources":{"limits":{"nvidia.com/gpu":"1"}}}]}},
+	          "Nodes":{"items":[{"metadata":{"name":"mystery","labels":{"accelerator.com/vendor":"nvidia"}},
+	          "status":{"allocatable":{"nvidia.com/gpu":"8"}}}]}}`
+	rec := postJSON(t, e.handleFilter, body)
+
+	var res extenderv1.ExtenderFilterResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if res.Nodes == nil || len(res.Nodes.Items) != 0 {
+		t.Fatalf("a node without a model label must not satisfy a model constraint, got %+v", res.Nodes)
+	}
+}
+
+func TestModelMatching(t *testing.T) {
+	cases := []struct {
+		want     []string
+		model    string
+		product  string
+		expected bool
+	}{
+		{[]string{"A100"}, "A100", "", true},
+		{[]string{"a100"}, "A100", "", true},
+		{[]string{"A100*"}, "A100-SXM4-80GB", "", true},
+		{[]string{"A100*"}, "H100", "", false},
+		{[]string{"H100,A100"}, "A100", "", true},
+		{[]string{"MI300X"}, "", "MI300X", true}, // product label is a fallback
+		{[]string{"MI300X"}, "", "", false},
+		{nil, "A100", "", false},
+	}
+	for _, tc := range cases {
+		if got := matchesAnyModel(tc.want, tc.model, tc.product); got != tc.expected {
+			t.Errorf("matchesAnyModel(%v, %q, %q)=%v want %v", tc.want, tc.model, tc.product, got, tc.expected)
+		}
 	}
 }

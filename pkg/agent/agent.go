@@ -40,9 +40,11 @@ type Config struct {
 	SDKPath         string
 	MetricsAddr     string
 	Period          time.Duration
-	PublishNative   bool
 	AllocateEnv     []string
 	UnifiedResource string
+	// ResourceMode is "native" (default) or "unified". It decides which names the
+	// node advertises; a card is advertised under exactly one of them.
+	ResourceMode string
 	// DisabledVendors is the set of vendor IDs to ignore entirely. Derived from
 	// policy spec.vendors[*].enabled=false and passed as a flag so the agent
 	// needs no API access.
@@ -72,6 +74,10 @@ func DefaultConfig() Config {
 		MetricsAddr:     ":9403",
 		Period:          15 * time.Second,
 		UnifiedResource: resource.Unified,
+		// native is the default: the resource name is what carries vendor (and
+		// often SKU) semantics, and a service pinned to nvidia.com/gpu must not
+		// silently land on a PPU.
+		ResourceMode:    ModeNative,
 		WriteProfile:    true,
 		WriteTopology:   true,
 		WriteLabels:     true,
@@ -139,7 +145,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 
 	klog.Infof("agent starting: node=%s period=%s unified=%s native=%v",
-		a.cfg.NodeName, a.cfg.Period, a.cfg.UnifiedResource, a.cfg.PublishNative)
+		a.cfg.NodeName, a.cfg.Period, a.cfg.UnifiedResource, a.cfg.ResourceMode != ModeUnified)
 
 	ticker := time.NewTicker(a.cfg.Period)
 	defer ticker.Stop()
@@ -281,11 +287,23 @@ func (a *Agent) evaluate(ctx context.Context, snap *discovery.Snapshot) []Vendor
 	return states
 }
 
+// Resource modes. The string values match the CRD enum.
+const (
+	ModeNative  = "native"
+	ModeUnified = "unified"
+)
+
 // merge flattens vendor results and builds the per-resource device lists.
 //
-// On a mixed node the unified resource counts every card; the vendor prefix in
-// each device ID is what lets Allocate route correctly. Native aliases, when
-// enabled, carry only their own vendor's devices.
+// The invariant that matters: **one card, one resource name**. Advertising the
+// same card under nvidia.com/gpu and accelerator.com/gpu makes kubelet account for
+// two units, and then two pods — each asking for a different name — can be handed
+// the same card. Earlier versions did exactly that; this function is the fix.
+//
+// In native mode each device contributes the name it declares (per-card
+// gpu.intel.com/i915 vs .../xe, or a SKU-specific Ascend name), falling back to the
+// adapter's own default. In unified mode every card contributes exactly one name:
+// the unified resource.
 func (a *Agent) merge(states []VendorState) ([]vendors.Device, map[string][]vendors.Device) {
 	all := make([]vendors.Device, 0, 16)
 	byResource := map[string][]vendors.Device{}
@@ -295,24 +313,34 @@ func (a *Agent) merge(states []VendorState) ([]vendors.Device, map[string][]vend
 			continue
 		}
 		all = append(all, st.Devices...)
-		byResource[a.cfg.UnifiedResource] = append(byResource[a.cfg.UnifiedResource], st.Devices...)
-
-		if a.cfg.PublishNative {
-			// Names come from the registry, not from a table in core code: an
-			// adapter may publish several ecosystem names (Intel ships both
-			// gpu.intel.com/i915 and .../xe).
-			for _, native := range vendors.NativeResources()[st.ID] {
-				byResource[native] = append(byResource[native], st.Devices...)
+		for _, d := range st.Devices {
+			name := a.resourceNameFor(st.ID, d)
+			if name == "" {
+				// A vendor with no resource name cannot be advertised at all; the
+				// profile still reports its devices so the gap is visible.
+				continue
 			}
+			byResource[name] = append(byResource[name], d)
 		}
 	}
 
-	if len(byResource[a.cfg.UnifiedResource]) == 0 {
-		// Keep the resource present with zero devices so kubelet removes stale
-		// capacity instead of showing a number nobody serves.
-		byResource[a.cfg.UnifiedResource] = nil
-	}
+	// No devices means no endpoints at all: Manager.Sync retires the ones that
+	// existed, the sockets disappear, and kubelet drops the stale capacity. The
+	// alternative (publishing a resource with 0 devices) keeps a name alive that
+	// nothing serves, which is how pods end up Pending with "insufficient" on a
+	// node that appears to have the resource.
 	return all, byResource
+}
+
+// resourceNameFor decides the single name a card is advertised under.
+func (a *Agent) resourceNameFor(id vendors.ID, d vendors.Device) string {
+	if a.cfg.ResourceMode == ModeUnified {
+		return a.cfg.UnifiedResource
+	}
+	if d.NativeResource != "" {
+		return d.NativeResource
+	}
+	return vendors.DefaultNativeResource(id)
 }
 
 // publish fans the snapshot out to labels, metrics, topology and the profile.

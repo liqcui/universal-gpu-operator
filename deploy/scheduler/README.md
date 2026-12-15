@@ -13,6 +13,16 @@ Everything else (capacity, taints, affinity) is already handled natively. The
 extender deliberately does not re-implement scheduling: it reads
 `accelerator.com/count` / `accelerator.com/ready` labels and returns a score.
 
+It also enforces the two hardware constraints a unified resource cannot express —
+**and in native mode it reads capacity under the vendor's resource name**, not only
+under `accelerator.com/gpu`:
+
+| Pod request | Effect |
+|---|---|
+| `annotations: accelerator.com/vendor: nvidia` | hard filter: nodes of another vendor are dropped with a reason |
+| `annotations: accelerator.com/model: "A100*"` | hard filter: comma = OR, trailing `*` = prefix match; a node that reports no model is **not** treated as compatible |
+| neither annotation | scoring only (locality + homogeneity), as before |
+
 Why an HTTP extender instead of a scheduler plugin: an extender is a plain HTTP
 service with **no coupling to the scheduler framework's Go API**, which changes
 between minor releases. The cost is one extra RPC per scheduling cycle for pods

@@ -118,6 +118,19 @@ func NativeResourceOwners() map[string]ID {
 	return out
 }
 
+// DefaultNativeResource returns the first native resource name an adapter
+// declares, or "" when it declares none.
+//
+// This is the fallback for a device that does not name its own resource (see
+// Device.NativeResource). The *first* name wins by declaration order, which keeps
+// the choice deterministic and reviewable in the adapter.
+func DefaultNativeResource(id ID) string {
+	if names := NativeResources()[id]; len(names) > 0 {
+		return names[0]
+	}
+	return ""
+}
+
 // PCIMatches returns each adapter's PCI match, keyed by vendor ID. Adapters that
 // publish no IDs (unverified placeholders) are omitted.
 func PCIMatches() map[ID]PCIMatch {

@@ -10,7 +10,7 @@
 | `cmd/manager` | 装配 controller/webhook，读 flag | 不含逻辑 |
 | `cmd/agent` | 解析 flag，装配 agent，退出码 | 不含逻辑 |
 | `internal/controller` | 策略状态机、节点聚合 | 不碰设备；不 import vendor |
-| `internal/webhook` | 容忍度注入、厂商亲和、资源别名改写 | 不校验硬件 |
+| `internal/webhook` | 容忍度注入、unified 模式下的别名改写 | 不校验硬件；native 模式下**不改写**资源名 |
 | `internal/scheduler` | 拓扑/厂商打分（纯函数）+ HTTP extender 适配 | 不直接调用 kube-scheduler API |
 | `pkg/vendors` | **契约**：Vendor 接口、Device/Capability/Health 类型、注册表、设备 ID 编解码 | 不知道 Kubernetes |
 | `pkg/vendors/*` | 六家适配器（nvidia/amd/ascend/theader/metax/intel） | 不 import client-go；不写日志到 stdout 以外 |
@@ -22,7 +22,7 @@
 | `pkg/labeler` | 统一标签计算 + merge patch | 不写厂商专有键（由适配器提供） |
 | `pkg/metrics` | 统一指标渲染 + DCGM 别名映射 + 厂商采集器调度 | 不实现采集（适配器实现） |
 | `pkg/topology` | NUMA/互连分组 + 注解 | 不做调度决策 |
-| `pkg/resource` | 资源名、标签前缀、别名规则、解析 | 唯一允许拼字符串的地方 |
+| `pkg/resource` | 统一资源名、标签/注解常量 | 不含任何厂商名（厂商名由适配器声明） |
 | `pkg/agent` | 节点流水线：discover→detect→ensure→publish | 不含任何厂商 if |
 | `internal/version` | 构建信息 | — |
 
@@ -127,10 +127,11 @@ kubelet 以 **resource name** 为键注册插件，一个进程可以服务多�
 ```
 pkg/deviceplugin.Manager
   ├─ endpoint("accelerator.com/gpu")   → socket accelerator-com-gpu-device-plugin.sock
-  └─ endpoint("nvidia.com/gpu")        → 仅当 publishNativeResources=true
+  └─ endpoint("nvidia.com/gpu")        → native 模式（默认）：一张卡一个名字
+  └─ endpoint("accelerator.com/gpu")   → 仅 unified 模式
 ```
 
-`Manager.Sync(ctx, byResource)` 按 vendor 分组计算每个 resource 的 device 列表，然后只对**变化了的** endpoint 推送 `ListAndWatch`。这避免了统一资源每次全量刷新导致 kubelet 侧不必要的重新计算。
+`Manager.Sync(ctx, byResource)` 按资源名分组计算 device 列表（native 模式下按每张卡声明的名字分组），然后只对**变化了的** endpoint 推送 `ListAndWatch`；资源名从地图里消失时停止该 endpoint，kubelet 随即清掉陈旧容量。
 
 ## 6. 规模预期
 

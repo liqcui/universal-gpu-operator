@@ -24,13 +24,13 @@ import (
 // resolved holds the values every component render needs, computed once per
 // reconcile so that components do not re-read the policy.
 type resolved struct {
-	namespace     string
-	unified       string
-	publishNative bool
-	agentImage    string
-	labelerImage  string
-	validatorImg  string
-	args          []string
+	namespace    string
+	unified      string
+	resourceMode string
+	agentImage   string
+	labelerImage string
+	validatorImg string
+	args         []string
 	// policy is kept so component renderers can honour per-component overrides
 	// (image/args/env) without re-reading the object.
 	policy *v1alpha1.AcceleratorClusterPolicy
@@ -353,7 +353,7 @@ func (r *PolicyReconciler) renderAgent(ctx context.Context, p *v1alpha1.Accelera
 		"--period=15s",
 		"--metrics-addr=:9403",
 		"--unified-resource=" + res.unified,
-		fmt.Sprintf("--publish-native=%t", res.publishNative),
+		"--resource-mode=" + res.resourceMode,
 	}
 	args = append(args, res.args...)
 	image, args := res.withComponentOverrides("devicePlugin", res.agentImage, args)
@@ -445,28 +445,88 @@ exit 1`
 	args = append(args, extraArgs...)
 	args = append(args, script)
 
+	resourceName, nodeSelector, ok := r.validatorTarget(ctx, res)
+	if !ok {
+		// Nothing to validate yet: rendering a Job that requests a resource no
+		// node advertises leaves it Pending forever, and a Pending Job is
+		// indistinguishable from a broken operator. Status explains instead.
+		return nil, nil
+	}
+
 	job := BuildJob(JobOpts{
 		// The image is part of the name: a Job's pod template is immutable, so a
 		// validator image bump must create a new Job instead of failing to patch
 		// the completed one with "field is immutable".
-		Name:         jobName("validator", res.unified+"|"+image),
+		Name:         jobName("validator", resourceName+"|"+image),
 		Namespace:    res.namespace,
 		Image:        image,
 		Command:      []string{"/bin/sh", "-c"},
 		Args:         args,
 		Component:    "validator",
-		ResourceName: res.unified,
+		ResourceName: resourceName,
 		Count:        1,
-		NodeSelector: map[string]string{resource.LabelReady: "true"},
+		NodeSelector: nodeSelector,
 	})
 	return []client.Object{job}, nil
 }
 
 func (r *PolicyReconciler) statusValidator(ctx context.Context, p *v1alpha1.AcceleratorClusterPolicy, res resolved) (v1alpha1.ComponentStatus, error) {
+	resourceName, _, ok := r.validatorTarget(ctx, res)
+	if !ok {
+		return status("validator", v1alpha1.StateNotReady, "NoReadyAcceleratorNode",
+			"no ready accelerator node yet; the validator Job is rendered once one exists"), nil
+	}
 	image, _ := res.withComponentOverrides("validator", res.validatorImg, nil)
-	want := jobName("validator", res.unified+"|"+image)
+	want := jobName("validator", resourceName+"|"+image)
 	r.pruneValidatorJobs(ctx, res.namespace, want)
 	return ObserveJob(ctx, r.Client, want, res.namespace)
+}
+
+// validatorTarget decides which resource the validator requests and on which node.
+//
+// Unified mode is trivial (there is one name). Native mode needs the vendor of a
+// ready node, because each vendor's cards are advertised under their own name —
+// and the operator must not guess which vendor the cluster is running. The vendor
+// is read from the node labels the labeler writes, so the answer is data, and the
+// validator validates what is actually deployed instead of a hardcoded vendor.
+func (r *PolicyReconciler) validatorTarget(ctx context.Context, res resolved) (string, map[string]string, bool) {
+	if res.resourceMode == string(v1alpha1.ResourceModeUnified) {
+		return res.unified, map[string]string{resource.LabelReady: "true"}, true
+	}
+
+	nodes := &corev1.NodeList{}
+	if err := r.List(ctx, nodes); err != nil {
+		return "", nil, false
+	}
+
+	counts := map[string]int{}
+	for _, n := range nodes.Items {
+		if n.Labels[resource.LabelReady] != "true" {
+			continue
+		}
+		if v := n.Labels[resource.LabelVendor]; v != "" && v != "none" {
+			counts[v]++
+		}
+	}
+
+	best, bestCount := "", 0
+	for id, c := range counts {
+		// Deterministic tie-break: sorted IDs, first hit wins.
+		if c > bestCount || (c == bestCount && id < best) {
+			best, bestCount = id, c
+		}
+	}
+	if best == "" {
+		return "", nil, false
+	}
+	name := vendors.DefaultNativeResource(vendors.ID(best))
+	if name == "" {
+		return "", nil, false
+	}
+	return name, map[string]string{
+		resource.LabelReady:  "true",
+		resource.LabelVendor: best,
+	}, true
 }
 
 // pruneValidatorJobs removes validator Jobs that this operator owns but no longer

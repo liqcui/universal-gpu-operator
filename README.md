@@ -74,19 +74,49 @@
 
 ---
 
-## 3. 统一资源模型
+## 3. 资源模型：原生名优先，统一名可选
 
 ### 3.1 资源名
 
+**默认（`mode: native`）每个厂商报自己的名字**，工作负载按资源名天然选厂商：
+
+| 厂商 | 原生资源名 | 说明 |
+|---|---|---|
+| 平头哥 | `alibabacloud.com/ppu` | 主实现 |
+| NVIDIA | `nvidia.com/gpu` | |
+| AMD | `amd.com/gpu` | |
+| 华为昇腾 | `huawei.com/Ascend910` | 生态普遍硬编码该名 |
+| Intel | `gpu.intel.com/i915` 或 `gpu.intel.com/xe` | **按卡决定**：内核里哪个 KMD 绑定了它 |
+| 沐曦 | `metax-tech.com/gpu` | PCI ID 待核对 |
+
+**为什么原生名是默认**：资源名不只表示数量，它承载语义。推理服务和模型对硬件的限制是真实存在的——
+某个模型只支持 CUDA、某个服务只在 80GB 显存上放得下、某个框架只认昇腾。一个整数
+`accelerator.com/gpu: 1` 无法表达"我要 NVIDIA A100"，调度器只能按数量筛，Pod 就会被放到
+"有卡但不是那张卡"的节点上：容器起来了、CUDA 初始化失败，或者慢一个数量级。
+
+`mode: unified` 是可选的聚合模式：所有卡只报 `accelerator.com/gpu`，用于确实需要"任意加速卡"的场景。
+
+```yaml
+spec:
+  compatibility:
+    mode: native          # 默认
+    rewriteAliases: false # 仅 unified 模式可开：准入时把原生名改写成统一名
 ```
-accelerator.com/gpu          # 唯一调度资源，整数，跨厂商通用
-```
 
-原生资源名（`nvidia.com/gpu`、`gpu.intel.com/xe` 等）默认**不上报**，只在 `spec.compatibility.publishNativeResources=true` 时作为**别名**额外上报，用于迁移期。为什么默认关闭：同一张卡上报两个资源，kubelet 会认为节点有两份容量，调度会超额分配（这是 1+1>2 的经典事故）。
+**不变式：一张卡在任何模式下只挂一个资源名。** 同一张卡同时出现在 `nvidia.com/gpu` 和
+`accelerator.com/gpu` 下时，kubelet 会记两份容量，两个各要一个名字的 Pod 都能通过调度，
+而 device plugin 不跨资源记账——**同一张物理卡会被分配给两个容器**。这是必然，不是概率。
+合并逻辑在 `pkg/agent.merge()`，回归断言在 `pkg/agent/agent_test.go`。
 
-别名表**不在核心代码里**：每个适配器通过 `NativeResources()` 声明自己的原生资源名，webhook 与 agent 从注册表读取（Intel 一家就声明了两个名字）。这样接新卡不需要改 webhook。
+选型（厂商 → 型号 → 显存）见 [0007 模型约束与放置](docs/architecture/0007-model-constraints-and-placement.md)：
+资源名管厂商，节点标签 `accelerator.com/model` 管型号，`nodeSelector` 是硬约束；
+需要"不想把池设计写进业务清单"时，用 Pod 注解 `accelerator.com/model: "A100*"` + extender。
 
-迁移策略见 [ADR-0001](docs/decisions/0001-single-unified-resource.md)：别名 + webhook 改写，双轨一个发布周期后关掉别名。
+原生资源名的清单**不在核心代码里**：每个适配器通过 `NativeResources()` 声明生态名，
+每张卡通过 `Device.NativeResource` 声明自己用哪一个（Intel 的两套 KMD 靠这个分开），
+webhook / agent / extender 从注册表读取。接新卡不需要改核心代码。
+
+迁移到 unified 是一次集群级切换（本工程单例策略），逐池切换需要多实例（评审报告 P2-1）。
 
 ### 3.2 设备 ID
 
@@ -94,13 +124,14 @@ accelerator.com/gpu          # 唯一调度资源，整数，跨厂商通用
 <vendorID>:<vendorDeviceUUID>      例如 nvidia:GPU-8a3f...  theader:0000:3b:00.0
 ```
 
-Unified 资源的 capacity 是一个整数，但 `Allocate` 必须知道"这 1 个额度是哪张卡"。设备 ID 前缀是唯一的反查依据，也是混合厂商节点（少见但合法）能工作的原因。
+每个资源的 capacity 都是整数，但 `Allocate` 必须知道"这 1 个额度是哪张卡"。设备 ID 前缀是唯一的反查依据，
+也是混合厂商节点（少见但合法）能工作的原因；同一个节点上不同厂商的卡走各自的原生资源名。
 
 ### 3.3 标签契约（统一命名）
 
 | 键 | 取值 | 含义 |
 |---|---|---|
-| `accelerator.com/vendor` | `nvidia`/`amd`/`ascend`/`theader`/`metax`/`none` | 节点主厂商（按可分配卡数取最多者；驱动坏了仍报 PCI 检测到的厂商；无卡写 `none`） |
+| `accelerator.com/vendor` | `nvidia`/`amd`/`ascend`/`theader`/`metax`/`intel`/`none` | 节点主厂商（按可分配卡数取最多者；驱动坏了仍报 PCI 检测到的厂商；无卡写 `none`） |
 | `accelerator.com/installed` | `true`/`false` | **硬件是否存在**，不是"是否可用"。驱动挂了要报 `true`+`ready=false`，否则坏节点会伪装成 CPU 节点 |
 | `accelerator.com/ready` | `true`/`false` | 出现的每个厂商都 healthy，且至少 1 张可分配卡 |
 | `accelerator.com/count` | `0..N` | 可分配卡数（= 调度器会执行的那个数） |
@@ -125,7 +156,7 @@ Unified 资源的 capacity 是一个整数，但 `Allocate` 必须知道"这 1 �
 | 1 | `nodeFeature` | 总是 | NFD 配置 + 各厂商 PCI ID 的 NodeFeatureRule |
 | 2 | `driver` | 总是 | `mode=validate`（默认，驱动由装机镜像提供）。`mode=managed` 会被**显式拒绝**而不是静默降级（见 P2-2 路线：托管交给 KMM） |
 | 3 | `runtime` | 仅 `NeedsRuntimeHook` 的厂商 | NVIDIA toolkit / 昇腾 runtime；平头哥、AMD、沐曦跳过。**只检测、从不改 containerd 配置**，所以没有 validate/managed 之分 |
-| 4 | `devicePlugin` | 总是 | 统一资源上报（+ 可选原生别名） |
+| 4 | `devicePlugin` | 总是 | 资源上报：默认按卡报各厂商原生名（unified 模式则只报聚合名） |
 | 5 | `labeler` | 总是 | 统一标签，全节点 |
 | 6 | `topology` | 可选 | NUMA/PCIe/互连注解 |
 | 7 | `metrics` | 可选 | 统一指标名 + DCGM 兼容别名（仅名称与单位一致的三项，见 `pkg/metrics.Alias`） |
@@ -192,7 +223,7 @@ kubectl -n accelerator-system logs smoke-accelerator
 api/v1alpha1/          AcceleratorClusterPolicy、AcceleratorNodeProfile
 cmd/manager, cmd/agent 控制面 / 节点面入口
 internal/controller/   状态机、节点汇总、DS/Job/Service 渲染与 SSA
-internal/webhook/      容忍度注入 + 资源别名改写（含单测）
+internal/webhook/      容忍度注入 + unified 模式下的别名改写（含单测）
 internal/scheduler/    调度扩展（纯函数打分 + HTTP extender）
 pkg/vendors/           契约 + 编译期注册表（package vendors）
 pkg/vendors/amd|ascend|intel|metax|nvidia|theader/  六家适配器
@@ -201,7 +232,7 @@ pkg/discovery/         PCI/sysfs/procfs 原始事实，无厂商语义
 pkg/deviceplugin/      多资源 gRPC 端点管理（每资源一个 socket）
 pkg/driver, pkg/runtime 驱动与运行时供给（接口 + 通用实现）
 pkg/labeler, pkg/metrics, pkg/topology
-pkg/resource/          资源命名与别名规则（单一事实源）
+pkg/resource/          标签/注解/统一资源命名常量（不含厂商名）
 pkg/agent/             节点流水线（discover → evaluate → merge → sync → publish）
 deploy/
   crd/                 两个 CRD（手写 v1 structural schema）
@@ -211,10 +242,10 @@ deploy/
   nfd/                 NFD 前置说明与类白名单陷阱
   scheduler/           extender 启用方式与打分表
   samples/             默认策略、平头哥优先策略、冒烟测试 Pod
-docs/                  architecture/（6 篇）+ decisions/（6 篇 ADR）+ review/（评审报告）
+docs/                  architecture/（7 篇）+ decisions/（6 篇 ADR）+ review/（评审报告）
 ```
 
-测试当前覆盖（12 个包、58 个测试函数）：
+测试当前覆盖（13 个包、71 个测试函数）：
 
 | 包 | 断言什么 |
 |---|---|
@@ -226,7 +257,8 @@ docs/                  architecture/（6 篇）+ decisions/（6 篇 ADR）+ revi
 | `pkg/labeler` | 全键恒返、`installed` vs `ready` 语义、残留键显式置空、坏驱动可见 |
 | `pkg/metrics` | 标签值只转义一次、ready 厂商仍有序列、别名单位/语义正确 |
 | `pkg/driver` | 版本比较、`minVersion` 包装器、未知版本 ≠ 旧版本 |
-| `internal/scheduler` | 13 个打分用例 + **真实 kube-scheduler 线上报文**的解码/回包形状 |
+| `internal/scheduler` | 13 个打分用例 + **真实 kube-scheduler 线上报文**的解码/回包形状 + vendor/model 硬过滤与 fail-closed |
+| `pkg/agent` | 资源模式：native 一卡一名、unified 只报聚合名、未就绪厂商不报容量 |
 | `internal/webhook` | max 合并、initContainer、别名覆盖、容忍度幂等 |
 
 **未覆盖**：controller 状态机（需要 envtest）、deviceplugin 的 gRPC 端点（需要伪 kubelet）、

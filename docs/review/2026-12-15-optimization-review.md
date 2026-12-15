@@ -12,7 +12,7 @@
 
 这个工程的设计文档水平高于它的代码质量：架构分层、能力矩阵、诚实标注都是对的，但**代码从未被编译过**——所以第一个问题不是性能、不是扩展性，而是 `pkg/vendor/` 这个目录名让整个模块一行都编不过，RBAC 少一条 `leases` 让控制面起不来，调度扩展器与 kube-scheduler 的线上协议不匹配让它永远返回 400（而 400 被调度器静默忽略，看起来像"扩展器没有意见"）。
 
-本次已完成 **6 类 P0 阻断 + 10 类 P1 正确性** 的修复，并把 17 个"CRD 里声明了但代码里没实现"的字段处理干净：10 个改为真正生效、7 个删除；新增 24 个测试把修复钉住。此外接入第 6 家厂商 **Intel**，并把核心代码里最后两处"厂商名单"删除（**新增一家卡现在只改 2 个文件**，见 P2-8）。**当前状态：`go build` / `go vet` / `go test` 全绿（12 个包、63 个用例）**，但**仍未在任何真机上验证**。
+本次已完成 **7 类 P0 阻断（含资源模型纠偏）+ 10 类 P1 正确性** 的修复，并把 17 个"CRD 里声明了但代码里没实现"的字段处理干净：10 个改为真正生效、7 个删除；新增 24 个测试把修复钉住。此外接入第 6 家厂商 **Intel**，并把核心代码里最后两处"厂商名单"删除（**新增一家卡现在只改 2 个文件**，见 P2-8）。**当前状态：`go build` / `go vet` / `go test` 全绿（13 个包、71 个测试函数 + 18 个子用例）**，但**仍未在任何真机上验证**。
 
 ---
 
@@ -22,7 +22,7 @@
 |---|---|---|
 | 真编译 | 下载 Go 1.26.12 到工作区，`GOFLAGS=-mod=mod`、走本机 HTTP 代理拉依赖 | 一切"看起来对但编译不过"的问题 |
 | 真运行测试 | `go vet` / `go test ./...` / `gofmt -l` | 断言与实现不一致、vet 级错误 |
-| 逐文件通读 | 47 个 `.go` + 14 个 YAML + 12 篇文档 | 逻辑错误、语义错误、文档漂移 |
+| 逐文件通读 | 51 个 `.go` + 11 个 YAML 清单 + 17 篇文档 | 逻辑错误、语义错误、文档漂移 |
 | 上游对照 | NVIDIA `ClusterPolicy`/`assets/state-*`/GFD/validator、ROCm `DeviceConfig`/KMM/exporter、NFD `pci.device` 属性格式、kube-scheduler `extender/v1` 类型定义 | "自创协议"与"上游契约"不一致处 |
 | 交叉验证 | 与本地 `ppu-device-plugin`（资源名、NFD 规则、标签清理逻辑）、`accelerator-platform-v8`（extender 用真实 `extenderv1` 包）比对 | 同一组织内两套实现的分叉 |
 
@@ -36,7 +36,7 @@
 
 | 级别 | 数量 | 判定标准 |
 |---|---|---|
-| **P0 阻断** | 6 | 不修则编不过 / 起不来 / 核心功能恒失效 |
+| **P0 阻断** | 7 | 不修则编不过 / 起不来 / 核心功能恒失效 / 语义错误 |
 | **P1 正确性** | 10 | 能跑，但会在特定节点/规模/时序下给出错误结果或错误状态 |
 | **P2 架构** | 7 | 与上游能力差距、规模化与演进风险 |
 | **API 诚信** | 17 个字段 | CRD 声明了但代码不读（10 改为生效、7 删除） |
@@ -278,6 +278,45 @@ Intel 顺带暴露了三个通用陷阱，都已写进 0004/0006：
 2. **8086 也是网卡厂商**：不做 class 过滤，一台插满 25GbE 的机器会看起来有 8 张 GPU。
 3. **卡号 ≠ 索引**：`renderD128+index` 的猜测在 vfio 绑定或 minor 复用后依然"成功"，只是拿到别人的节点 → 新增 `discovery.DRMNodeNames` 从 `/sys/bus/pci/devices/<bdf>/drm` 精确解析。
 
+### P0-7　资源模型设计错误：统一资源无法表达"模型/服务对 GPU 的限制"（**评审后纠偏**）
+
+初版（以及本报告第一稿）把"只报 `accelerator.com/gpu`"当成优点。这是错的，而且在异构集群里是
+**功能性错误**，不是风格问题：
+
+| 问题 | 后果 |
+|---|---|
+| 统一资源是一个整数 | 无法表达"我要 NVIDIA A100"、"这个模型只吃 80GB"、"该服务只支持昇腾 CANN" |
+| 调度器只能按数量筛 | Pod 被放到"有卡但不是那张卡"的节点：容器起来了，CUDA/驱动初始化失败，或慢一个数量级 |
+| 容量语义失真 | 8 张 PPU + 8 张 A100 在统一资源下就是 16，而一个只吃 CUDA 的任务一块也用不上 |
+| 业务清单被迫跨厂商写 | 表面上"复用"，实际上把硬件约束从清单里抹掉了 |
+
+**决策修正**（ADR-0001 已重写）：
+
+1. **默认报原生名**（`native` 模式）：`nvidia.com/gpu`、`amd.com/gpu`、`huawei.com/Ascend910`、
+   `alibabacloud.com/ppu`、`gpu.intel.com/{i915,xe}`、`metax-tech.com/gpu`。资源名即厂商契约。
+2. **统一名可选**（`unified` 模式）：只用于"任意加速卡都行"的批处理，且此时**不报原生名**，
+   webhook 改写仅在 `mode=unified && rewriteAliases=true` 时生效。
+3. **不变式：一张卡只挂一个资源名**。初版担心的"1+1>2"不是靠关掉原生名解决的，而是靠
+   *永远不给同一张卡两个名字* 解决的。合并逻辑 `pkg/agent.merge()` + 回归断言 `pkg/agent/agent_test.go`。
+4. **型号/显存约束不进资源名**，否则 capacity 会按型号分裂、重复计数；走
+   **节点标签 + nodeSelector**（硬）与 **Pod 注解 + extender**（`accelerator.com/vendor`、
+   `accelerator.com/model`，逗号=OR、`*`=前缀，节点不报型号视为不匹配/fail closed）。
+   见新增的 [0007 模型约束与放置](../architecture/0007-model-constraints-and-placement.md)。
+
+**连带修复**（都是这句话暴露出来的真 bug）：
+
+- device plugin 原来把**厂商的全部设备同时挂到每个声明的原生名**上（Intel 的 i915/xe 就会各拿全部卡）
+  → 改为**每张卡声明一个名字**（`Device.NativeResource`），按卡分组；
+- extender 原来只读 `accelerator.com/gpu` 的 allocatable 和 Pod 的 unified 请求 → native 模式下
+  它会认为所有节点零卡、静默失效；改为按 Pod 实际请求的资源名读容量；
+- webhook 原来无条件改写原生名 → native 模式必须完全不改写（否则把 A 厂商的活迁到 B 厂商）；
+- labeler 的 `vendor/model/memory/partition` 标签本来就有，本次把它们写成**明确的可选型契约**（0007）。
+
+**验证**：`go test ./pkg/agent/...`（native/unified 两模式下一卡一名）、
+`go test ./internal/webhook/...`（native 不改写、unified+rewrite 改写、requests-only 也改写）、
+`go test ./internal/scheduler/...`（vendor/model 硬过滤、前缀匹配、未知型号 fail closed、
+native 资源容量读取）。
+
 ### 附：一个必须在上线前处理的命名问题
 
 API group 是 `accelerator.example.com`，标签前缀里也有 `ppu.example.com/vendor`。`example.com` 是 RFC 2606 保留域，出现在生产 CRD/标签里意味着：
@@ -295,7 +334,7 @@ API group 是 `accelerator.example.com`，标签前缀里也有 `ppu.example.com
 |---|---|---|
 | `spec.images.agent/nodeLabeler/validator` | ✅ 生效 | ✅ 生效 |
 | `spec.images.nfd` | ❌ 死字段 | **删除**（NFD 由用户自装，见 `deploy/nfd/README.md`） |
-| `spec.compatibility.publishNativeResources` | ✅ | ✅ |
+| `spec.compatibility.publishNativeResources` | ⚠️ 语义反了（默认只报统一名） | **删除**，改为 `compatibility.mode: native|unified`（见 P0-7） |
 | `spec.compatibility.aliases` | ✅（webhook 覆盖） | ✅ |
 | `spec.driver.mode` | ⚠️ 仅生成一个"会被拒绝"的 flag | ✅ 语义明确：managed 显式拒绝 |
 | `spec.driver.minVersions` | ❌ 死字段 | ✅ → `--driver-min-version`，`driver.MinVersion` 包装器 |
@@ -341,7 +380,14 @@ API group 是 `accelerator.example.com`，标签前缀里也有 `ppu.example.com
 - `pkg/discovery/discovery.go`：新增 `DRMNodeNames`（BDF→card/renderD 的精确解析）与 `DisplayClasses`
 - `pkg/driver/driver.go`：新增 `AnyOf`（"任一模块已加载"语义，Intel i915/xe）
 - `pkg/vendors/{nvidia,amd,ascend,theader,metax}`：新增 `NativeResources()`/`PCIMatch()`
-- `api/v1alpha1/*`、`deploy/crd/*`：删除 7 个字段、新增 vendor capabilities
+- `api/v1alpha1/*`、`deploy/crd/*`：`compatibility.mode`（native|unified）取代 `publishNativeResources`、
+  删除 7 个字段、新增 vendor capabilities
+- `pkg/agent/agent.go`：资源模式、**一卡一资源名**（`merge`/`resourceNameFor`）、device-plugin 失败不再中断发布
+- `pkg/vendors/vendors.go`：`Device.NativeResource`（按卡决定原生名）
+- `internal/webhook/webhook.go`：native 模式不改写；unified 模式按 policy 改写
+- `internal/scheduler/extender.go`：按 Pod 实际请求的资源名读容量；vendor/model 硬过滤
+- `pkg/resource/resource.go`：新增 `AnnotationModel`（Pod 侧型号约束）
+- docs：ADR-0001 重写、新增 0007 模型约束与放置、samples 增加选型示例
 - `Makefile`：`verify` 纳入 `vendor-coverage`；`test` 去掉 `-race`（无 C 工具链即失败）、新增 `test-race`；`manifests` 不再覆盖手写 RBAC
 - `README.md`、`docs/architecture/0002`,`0003`,`0006`、`deploy/scheduler/README.md`：与实际代码对齐
 
@@ -358,7 +404,7 @@ cd universal-gpu-operator
 go mod tidy               # 生成 go.sum（首次）
 go build ./...            # ok
 go vet ./...              # ok（0 条）
-go test ./... -count=1    # ok：12 个包，58 个测试函数 + 18 个子用例
+go test ./... -count=1    # ok：13 个包，71 个测试函数 + 18 个子用例
 gofmt -l .                # 空（0 个未格式化文件）
 
 # 与 Makefile/build 目标一致的目标平台交叉编译（CGO_ENABLED=0 GOOS=linux）
@@ -371,14 +417,14 @@ go list -deps ./pkg/agent ./internal/controller ./pkg/deviceplugin \
 
 # CRD 与 Go 类型的结构一致性（controller-gen v0.16.5 + 逐路径比对）
 controller-gen crd paths=./api/v1alpha1/... output:crd:dir=.crd-gen
-# AcceleratorClusterPolicy: 63/63 路径与类型一致
+# AcceleratorClusterPolicy: 64/64 路径与类型一致
 # AcceleratorNodeProfile  : 55/55 路径与类型一致
 # （仅描述文本不同——手写版有解释性注释，这是刻意保留的差异）
 
-# 全部 YAML 清单可解析（11 个文件 / 30 个文档，0 失败）
+# 全部 YAML 清单可解析（11 个文件 / 32 个文档，0 失败）
 ```
 
-代码规模：47 个 `.go`、约 7700 行（含测试）。
+代码规模：51 个 `.go`、约 8900 行（含测试）；11 个 YAML 清单（32 个文档）、17 篇文档；6 家适配器。
 
 ---
 
@@ -389,8 +435,8 @@ controller-gen crd paths=./api/v1alpha1/... output:crd:dir=.crd-gen
 | 任何真机（PPU / NVIDIA / AMD / 昇腾 / 沐曦） | ❌ 未跑 | 适配器的 procfs/sysfs 解析只在 fixture 下验证过；`ppu-smi` CSV 列序、`/dev/alixpu_ppu*` 命名、MIG 节点命名都需真机核对 |
 | controller 状态机 | ❌ 无 envtest | `applyComponent` 的依赖顺序、SSA 冲突、GC 行为未被测试覆盖 |
 | device plugin gRPC 端点 | ❌ 无伪 kubelet | `ListAndWatch` 推送、`Allocate` 去重、重注册时序未被端到端验证 |
-| CRD 与类型一致性 | ✅ 已验证 | `controller-gen` 结构 diff：63/63 与 55/55 路径一致（描述文本刻意不同） |
-| 全部 YAML 可解析 | ✅ 已验证 | 11 个清单文件 / 30 个文档，`kubectl apply` 前的语法关卡 |
+| CRD 与类型一致性 | ✅ 已验证 | `controller-gen` 结构 diff：64/64 与 55/55 路径一致（描述文本刻意不同） |
+| 全部 YAML 可解析 | ✅ 已验证 | 11 个清单文件 / 32 个文档，`kubectl apply` 前的语法关卡 |
 | webhook 证书链路 | ⚠️ 需手工补 `caBundle` | 默认 `failurePolicy: Ignore`，证书不匹配时"静默不生效"（这是刻意选择，但要在验收清单里显式检查） |
 | 多实例 / 多池 | ❌ 未支持 | 见 P2-1 |
 | 驱动托管 | ❌ 未实现 | 见 P2-2 |

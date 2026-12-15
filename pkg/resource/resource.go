@@ -41,6 +41,16 @@ const (
 	// LabelDedicated is applied to nodes reserved for accelerator workloads,
 	// which the webhook uses to inject the matching toleration.
 	LabelDedicated = LabelPrefix + "dedicated"
+
+	// AnnotationModel is the pod-side hardware request: "only place me on this
+	// accelerator model". It reuses the label key on purpose — one name for one
+	// concept, so a runbook and a pod spec cannot drift apart.
+	//
+	// This is what makes heterogeneous clusters usable for inference services:
+	// the resource name picks the vendor, the model annotation (or a nodeSelector on
+	// LabelModel/LabelProduct) picks the SKU. Comma-separated values are an OR, and
+	// a trailing "*" is a prefix match ("A100*" matches "A100-SXM4-80GB").
+	AnnotationModel = LabelModel
 )
 
 // Label joins the operator prefix with a key, so callers never concatenate.

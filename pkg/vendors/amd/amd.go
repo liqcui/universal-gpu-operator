@@ -22,6 +22,9 @@ import (
 
 const pciVendorID = "1002"
 
+// nativeResource is the resource name this card is advertised under in native mode.
+const nativeResource = "amd.com/gpu"
+
 // Adapter implements vendors.Vendor.
 type Adapter struct{}
 
@@ -88,12 +91,13 @@ func (a *Adapter) Enumerate(ctx context.Context, in vendors.EnumerateInput) ([]v
 	devices := make([]vendors.Device, 0, len(matched))
 	for i, p := range matched {
 		d := vendors.Device{
-			Vendor: vendors.AMD,
-			BDF:    p.BDF,
-			UUID:   p.BDF,
-			Index:  i,
-			NUMA:   p.NUMANode,
-			Health: vendors.HealthHealthy,
+			Vendor:         vendors.AMD,
+			NativeResource: nativeResource,
+			BDF:            p.BDF,
+			UUID:           p.BDF,
+			Index:          i,
+			NUMA:           p.NUMANode,
+			Health:         vendors.HealthHealthy,
 			DevNodes: []string{
 				kfd,
 				filepath.Join(in.DevRoot, "dri", fmt.Sprintf("renderD%d", 128+i)),
@@ -128,7 +132,7 @@ func (a *Adapter) Labels(devices []vendors.Device) map[string]string {
 }
 
 // NativeResources implements vendors.NativeResourceProvider.
-func (a *Adapter) NativeResources() []string { return []string{"amd.com/gpu"} }
+func (a *Adapter) NativeResources() []string { return []string{nativeResource} }
 
 // PCIMatch implements vendors.MatchDescriber.
 func (a *Adapter) PCIMatch() vendors.PCIMatch {

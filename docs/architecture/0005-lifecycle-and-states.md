@@ -113,7 +113,7 @@ t0+21s driver DS 在两节点启动，校验各自驱动
 t0+25s A: ready=true（nvidia 模块 + smi 正常）；B: ready=true（PPU 三模块）
 t0+26s runtime: A 节点需要 toolkit → 检测 containerd handler，存在则 Ready
                 B 节点 NeedsRuntimeHook=false → 不产生对象，空真 Ready
-t0+30s devicePlugin → A 上报 8，B 上报 8（统一资源）
+t0+30s devicePlugin → A 上报 8（如 nvidia.com/gpu），B 上报 8（各自原生资源名）
 t0+31s labeler → 全节点写 installed；无卡节点写 false
 t0+35s profiles 出现两条，vendors 分别为 nvidia/theader
 t0+40s validator → 每个厂商池各起一个 Pod（按 vendor 标签分组）

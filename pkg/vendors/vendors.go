@@ -142,6 +142,19 @@ type Device struct {
 	DevNodes []string `json:"devNodes,omitempty"`
 	Mounts   []Mount  `json:"mounts,omitempty"`
 
+	// NativeResource is the ecosystem resource name THIS CARD is advertised under
+	// when the policy is in native mode (the default).
+	//
+	// Per card, not per vendor, for two concrete reasons:
+	//   - Intel's i915 and xe cards are disjoint sets with different resource
+	//     names upstream; advertising both names for one card would double its
+	//     capacity;
+	//   - an ecosystem may expose SKU-specific names (Ascend 910B vs 910B2), and
+	//     the SKU is a property of the device, not of the adapter.
+	//
+	// Empty means "use the adapter's vendor-level default" (NativeResources()).
+	NativeResource string `json:"nativeResource,omitempty"`
+
 	// Envs are vendor conventions injected at Allocate (e.g.
 	// NVIDIA_VISIBLE_DEVICES). Merged with operator-level settings.
 	Envs map[string]string `json:"envs,omitempty"`

@@ -23,6 +23,9 @@ import (
 
 const pciVendorID = "19e5"
 
+// nativeResource is the resource name this card is advertised under in native mode.
+const nativeResource = "huawei.com/Ascend910"
+
 // sharedNodes must all be present; each one serves a distinct purpose and a
 // missing one makes the device unusable in a container.
 var sharedNodes = []string{"davinci_manager", "devmm_svm", "hisi_hdc"}
@@ -111,12 +114,13 @@ func (a *Adapter) Enumerate(ctx context.Context, in vendors.EnumerateInput) ([]v
 	devices := make([]vendors.Device, 0, len(indices))
 	for pos, idx := range indices {
 		d := vendors.Device{
-			Vendor: vendors.Ascend,
-			UUID:   fmt.Sprintf("npu-%d", idx),
-			Index:  pos,
-			Model:  "Ascend",
-			NUMA:   -1,
-			Health: vendors.HealthHealthy,
+			Vendor:         vendors.Ascend,
+			NativeResource: nativeResource,
+			UUID:           fmt.Sprintf("npu-%d", idx),
+			Index:          pos,
+			Model:          "Ascend",
+			NUMA:           -1,
+			Health:         vendors.HealthHealthy,
 			// Per-card node first, then the shared ones.
 			DevNodes: append([]string{filepath.Join(in.DevRoot, fmt.Sprintf("davinci%d", idx))}, shared...),
 		}
@@ -136,7 +140,7 @@ func (a *Adapter) Labels(devices []vendors.Device) map[string]string {
 }
 
 // NativeResources implements vendors.NativeResourceProvider.
-func (a *Adapter) NativeResources() []string { return []string{"huawei.com/Ascend910"} }
+func (a *Adapter) NativeResources() []string { return []string{nativeResource} }
 
 // PCIMatch implements vendors.MatchDescriber.
 func (a *Adapter) PCIMatch() vendors.PCIMatch {

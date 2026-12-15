@@ -74,9 +74,23 @@ func (a *Adapter) Capabilities() vendors.Capabilities {
 //
 // Both names are real: the upstream Intel GPU plugin registers
 // gpu.intel.com/i915 or gpu.intel.com/xe depending on which KMD owns the device.
-// Publishing both during a migration keeps existing manifests schedulable.
+// They are alternatives for a *given card*, not two names for one card — the per-card
+// choice happens in Enumerate, because advertising both would double the capacity.
 func (a *Adapter) NativeResources() []string {
 	return []string{"gpu.intel.com/i915", "gpu.intel.com/xe"}
+}
+
+// resourceFor maps the KMD that bound this card to its upstream resource name.
+//
+// The KMD is read from the PCI device's driver symlink (discovery.PCIDevice.Driver
+// comes from /sys/bus/pci/devices/<bdf>/driver), so this is a fact, not a guess.
+// Unknown drivers fall back to the vendor default (i915), which is what the
+// pre-xe plugin ecosystem used.
+func resourceFor(driver string) string {
+	if driver == "" {
+		return "gpu.intel.com/i915"
+	}
+	return "gpu.intel.com/" + driver
 }
 
 // PCIMatch implements vendors.MatchDescriber.
@@ -116,14 +130,15 @@ func (a *Adapter) Enumerate(ctx context.Context, in vendors.EnumerateInput) ([]v
 			// The device is bound to no DRM driver yet (driver loading) or is
 			// bound to vfio. Report it instead of hiding it.
 			devices = append(devices, vendors.Device{
-				Vendor: vendors.Intel,
-				BDF:    p.BDF,
-				UUID:   p.BDF,
-				Index:  i,
-				NUMA:   p.NUMANode,
-				Model:  modelOf(in.SysRoot, ""),
-				Health: vendors.HealthUnknown,
-				Reason: "no DRM device under sysfs for " + p.BDF + " (driver not bound?)",
+				Vendor:         vendors.Intel,
+				NativeResource: resourceFor(p.Driver),
+				BDF:            p.BDF,
+				UUID:           p.BDF,
+				Index:          i,
+				NUMA:           p.NUMANode,
+				Model:          modelOf(in.SysRoot, ""),
+				Health:         vendors.HealthUnknown,
+				Reason:         "no DRM device under sysfs for " + p.BDF + " (driver not bound?)",
 			})
 			continue
 		}
@@ -132,14 +147,15 @@ func (a *Adapter) Enumerate(ctx context.Context, in vendors.EnumerateInput) ([]v
 		renderPath := filepath.Join(in.DevRoot, "dri", render)
 
 		d := vendors.Device{
-			Vendor:   vendors.Intel,
-			BDF:      p.BDF,
-			UUID:     p.BDF,
-			Index:    i,
-			NUMA:     p.NUMANode,
-			Model:    modelOf(in.SysRoot, card),
-			Health:   vendors.HealthHealthy,
-			DevNodes: []string{cardPath, renderPath},
+			Vendor:         vendors.Intel,
+			NativeResource: resourceFor(p.Driver),
+			BDF:            p.BDF,
+			UUID:           p.BDF,
+			Index:          i,
+			NUMA:           p.NUMANode,
+			Model:          modelOf(in.SysRoot, card),
+			Health:         vendors.HealthHealthy,
+			DevNodes:       []string{cardPath, renderPath},
 			// The Intel UMD resolves hardware properties through these symlinks.
 			Mounts: []vendors.Mount{{
 				HostPath:      byPath,

@@ -144,7 +144,7 @@ var (
 - 匹配：`19e5`。
 - 枚举：`/dev/davinci0..N`；共享节点 `/dev/davinci_manager`、`/dev/devmm_svm`、`/dev/hisi_hdc`。
 - 运行时：**必须** `ascend-docker-runtime`（NeedsRuntimeHook=true），否则容器内看不到 `libascend*`。
-- 资源：统一资源 + 原生 `huawei.com/Ascend910`（昇腾生态普遍硬编码该资源名，建议开别名）。
+- 资源：`huawei.com/Ascend910`（昇腾生态普遍硬编码该资源名，native 模式下直接可用）。若真机确认了 910B/910B2 的 device ID，按卡改 `NativeResource` 即可分 SKU 上报，核心代码不动。
 
 ### intel（Intel，第六家，用于验证"解耦"是否真的成立）
 
@@ -157,7 +157,7 @@ var (
 - 挂载：`/dev/dri/by-path` 目录通过 `Device.Mounts` 注入，Intel 的 UMD 靠它解析硬件属性。
   这是契约里 `Mounts` 字段存在的第一个真实用例。
 - 原生资源：`gpu.intel.com/i915` 与 `gpu.intel.com/xe`（上游 Intel GPU plugin 按 KMD 分两个资源名）。
-  一个适配器声明多个名字，是核心别名表被删除的直接原因。
+  一个适配器可以声明多个候选名，但**每张卡只用其中一个**（`Device.NativeResource`），否则同一张卡会在两个资源名下各算一份容量。
 - 指标：`Metrics=false`。Intel 的计数器来自 `intel_gpu_top`（需要 CAP_PERFMON 与宿主工具），
   编一个"看起来像利用率"的 sysfs 数字只会让人误解。
 

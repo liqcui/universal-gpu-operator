@@ -28,6 +28,9 @@ import (
 // defaultVendorID is a placeholder, not a sourced fact. See package comment.
 const defaultVendorID = "9999"
 
+// nativeResource is the resource name this card is advertised under in native mode.
+const nativeResource = "metax-tech.com/gpu"
+
 // Adapter implements vendors.Vendor.
 type Adapter struct {
 	vendorID string
@@ -106,14 +109,15 @@ func (a *Adapter) Enumerate(ctx context.Context, in vendors.EnumerateInput) ([]v
 	devices := make([]vendors.Device, 0, len(matched))
 	for i, p := range matched {
 		d := vendors.Device{
-			Vendor:   vendors.MetaX,
-			BDF:      p.BDF,
-			UUID:     p.BDF,
-			Index:    i,
-			NUMA:     p.NUMANode,
-			Model:    "MetaX-" + p.DeviceID,
-			Health:   vendors.HealthHealthy,
-			DevNodes: []string{mxcd, filepath.Join(in.DevRoot, "dri", fmt.Sprintf("renderD%d", 128+i))},
+			Vendor:         vendors.MetaX,
+			NativeResource: nativeResource,
+			BDF:            p.BDF,
+			UUID:           p.BDF,
+			Index:          i,
+			NUMA:           p.NUMANode,
+			Model:          "MetaX-" + p.DeviceID,
+			Health:         vendors.HealthHealthy,
+			DevNodes:       []string{mxcd, filepath.Join(in.DevRoot, "dri", fmt.Sprintf("renderD%d", 128+i))},
 		}
 		for _, n := range d.DevNodes {
 			if !discovery.Exists(n) {
@@ -133,7 +137,7 @@ func (a *Adapter) Labels(devices []vendors.Device) map[string]string {
 }
 
 // NativeResources implements vendors.NativeResourceProvider.
-func (a *Adapter) NativeResources() []string { return []string{"metax-tech.com/gpu"} }
+func (a *Adapter) NativeResources() []string { return []string{nativeResource} }
 
 // PCIMatch implements vendors.MatchDescriber.
 //

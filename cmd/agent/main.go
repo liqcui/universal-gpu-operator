@@ -46,7 +46,8 @@ func main() {
 	flag.StringVar(&cfg.SDKPath, "sdk-path", "", "vendor SDK root (e.g. /usr/local/PPU_SDK) enabling ppu-smi metrics; empty disables")
 	flag.StringVar(&cfg.MetricsAddr, "metrics-addr", cfg.MetricsAddr, "listen address for /metrics; empty disables")
 	flag.DurationVar(&cfg.Period, "period", cfg.Period, "discovery interval")
-	flag.BoolVar(&cfg.PublishNative, "publish-native", false, "also advertise vendor-native resources (migration only)")
+	flag.StringVar(&cfg.ResourceMode, "resource-mode", cfg.ResourceMode,
+		"native (default): advertise each vendor's own resource name | unified: advertise only the unified one")
 	flag.StringVar(&cfg.UnifiedResource, "unified-resource", cfg.UnifiedResource, "the unified extended resource name")
 	flag.StringVar(&cfg.DriverMode, "driver-mode", "validate", "validate|managed (managed is refused by this build)")
 	flag.StringVar(&cfg.NodeName, "node", cfg.NodeName, "deprecated alias of --node-name")
@@ -88,6 +89,11 @@ func main() {
 		cfg.RunDevicePlugin = true
 	default:
 		klog.Errorf("unknown --role %q (want agent|labeler)", *role)
+		os.Exit(2)
+	}
+
+	if cfg.ResourceMode != agent.ModeNative && cfg.ResourceMode != agent.ModeUnified {
+		klog.Errorf("unknown --resource-mode %q (want native|unified)", cfg.ResourceMode)
 		os.Exit(2)
 	}
 

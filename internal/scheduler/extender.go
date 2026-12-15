@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -33,6 +34,7 @@ import (
 	accelv1 "github.com/liqcui/universal-gpu-operator/api/v1alpha1"
 	"github.com/liqcui/universal-gpu-operator/pkg/resource"
 	"github.com/liqcui/universal-gpu-operator/pkg/topology"
+	"github.com/liqcui/universal-gpu-operator/pkg/vendors"
 )
 
 // Options tune the scoring weights.
@@ -102,7 +104,8 @@ func (e *Extender) handleFilter(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	req := requestedCards(args.Pod)
+	reqName, req := requestedAccelerator(args.Pod)
+	vendorsWanted, modelsWanted := constraintsOf(args.Pod)
 	kept := make([]corev1.Node, 0, len(nodes))
 	failed := extenderv1.FailedNodesMap{}
 	for _, n := range nodes {
@@ -110,10 +113,23 @@ func (e *Extender) handleFilter(w http.ResponseWriter, r *http.Request) {
 			kept = append(kept, n)
 			continue
 		}
-		if capacityOf(&n) < req {
+		if capacityOf(&n, reqName) < req {
 			// The scheduler already filters on allocatable; this is a
 			// belt-and-braces check that also catches label drift.
 			failed[n.Name] = "insufficient accelerator capacity"
+			continue
+		}
+		// Vendor and model are hard constraints, not preferences: a pod that named
+		// one of them must not land on another. Fail closed when the node does not
+		// report the fact — "unknown" is not "compatible".
+		if len(vendorsWanted) > 0 && !containsFold(vendorsWanted, n.Labels[resource.LabelVendor]) {
+			failed[n.Name] = "vendor mismatch: pod wants " + joinList(vendorsWanted) +
+				", node reports " + n.Labels[resource.LabelVendor]
+			continue
+		}
+		if len(modelsWanted) > 0 && !matchesAnyModel(modelsWanted, n.Labels[resource.LabelModel], n.Labels[resource.LabelProduct]) {
+			failed[n.Name] = "model mismatch: pod wants " + joinList(modelsWanted) +
+				", node reports " + n.Labels[resource.LabelModel]
 			continue
 		}
 		kept = append(kept, n)
@@ -194,13 +210,13 @@ func (e *Extender) options(ctx context.Context) Options {
 //	+2   vendor match
 //	+1   dedicated node (labelled accelerator.com/dedicated)
 func (e *Extender) score(n *corev1.Node, pod *corev1.Pod, opts Options) int64 {
-	base := capacityOf(n)
+	reqName, req := requestedAccelerator(pod)
+	base := capacityOf(n, reqName)
 	if base > 4 {
 		base = 4
 	}
 
 	score := base
-	req := requestedCards(pod)
 
 	if opts.PreferNUMA && req > 1 {
 		if fitsNUMA(n, req) {
@@ -209,13 +225,14 @@ func (e *Extender) score(n *corev1.Node, pod *corev1.Pod, opts Options) int64 {
 	}
 
 	if opts.PreferSameVendor {
-		want := ""
-		if pod != nil {
-			want = pod.Annotations[resource.LabelVendor]
-		}
-		if want != "" && n.Labels[resource.LabelVendor] == want {
+		if wants, _ := constraintsOf(pod); len(wants) > 0 && containsFold(wants, n.Labels[resource.LabelVendor]) {
 			score += 2
 		}
+	}
+	// Model exactness is worth as much as vendor homogeneity: for an inference
+	// service the SKU usually decides whether the model fits at all.
+	if _, models := constraintsOf(pod); len(models) > 0 && matchesAnyModel(models, n.Labels[resource.LabelModel], n.Labels[resource.LabelProduct]) {
+		score += 2
 	}
 
 	if n.Labels[resource.LabelDedicated] == "true" {
@@ -276,28 +293,136 @@ func fitsNUMA(n *corev1.Node, want int64) bool {
 	return false
 }
 
-func capacityOf(n *corev1.Node) int64 {
-	raw, ok := n.Status.Allocatable[corev1.ResourceName(resource.Unified)]
-	if !ok {
-		// Fall back to the label: allocatable can lag a moment behind ListAndWatch.
-		v, _ := strconv.ParseInt(n.Labels[resource.LabelCount], 10, 64)
-		return v
+// capacityOf reads the free count for one resource name.
+//
+// In native mode (the default) the capacity lives under the vendor's own name, not
+// under accelerator.com/gpu — reading only the unified name made the extender
+// believe every node had zero cards and silently do nothing.
+func capacityOf(n *corev1.Node, name string) int64 {
+	if name == "" {
+		name = resource.Unified
 	}
-	return raw.Value()
+	if raw, ok := n.Status.Allocatable[corev1.ResourceName(name)]; ok {
+		return raw.Value()
+	}
+	// Fall back to the label: allocatable can lag a moment behind ListAndWatch.
+	v, _ := strconv.ParseInt(n.Labels[resource.LabelCount], 10, 64)
+	return v
 }
 
-func requestedCards(pod *corev1.Pod) int64 {
-	if pod == nil {
-		return 0
-	}
-	var total int64
-	for _, c := range pod.Spec.Containers {
-		if q, ok := c.Resources.Limits[corev1.ResourceName(resource.Unified)]; ok {
-			total += q.Value()
+// acceleratorNames is every resource name that means "a card", derived from the
+// registry so the extender carries no vendor names of its own.
+func acceleratorNames() map[string]bool {
+	out := map[string]bool{resource.Unified: true}
+	for _, names := range vendors.NativeResources() {
+		for _, n := range names {
+			out[n] = true
 		}
 	}
-	return total
+	return out
 }
+
+// requestedAccelerator finds the accelerator resource a pod asks for and how many.
+//
+// A pod uses exactly one name (native mode: the vendor's; unified mode: the unified
+// one), but the sum is taken across containers because extended resources are
+// per-container limits and the scheduler accounts for the pod total.
+func requestedAccelerator(pod *corev1.Pod) (string, int64) {
+	if pod == nil {
+		return "", 0
+	}
+	names := acceleratorNames()
+	var bestName string
+	var best int64
+	for _, c := range pod.Spec.Containers {
+		for name := range names {
+			if q, ok := c.Resources.Limits[corev1.ResourceName(name)]; ok {
+				if name == bestName || bestName == "" {
+					if name == bestName {
+						best += q.Value()
+					} else if q.Value() > 0 {
+						bestName, best = name, q.Value()
+					}
+				}
+			}
+		}
+	}
+	return bestName, best
+}
+
+// constraintsOf reads the pod's hardware constraints.
+//
+// Two annotations carry them, both optional and both hard constraints:
+//
+//	accelerator.com/vendor  nvidia | amd | theader | ascend | metax | intel
+//	accelerator.com/model   A100 | A100* | A100,H100      (OR, "*" is a prefix)
+//
+// Vendor is already implied by the resource name in native mode (nvidia.com/gpu
+// only exists on NVIDIA nodes), but in unified mode it is the only way to express
+// it — and "prefer the matching vendor" is not good enough when a workload's
+// user-space stack only works on one vendor.
+func constraintsOf(pod *corev1.Pod) (vendors, models []string) {
+	if pod == nil {
+		return nil, nil
+	}
+	return splitList(pod.Annotations[resource.LabelVendor]), splitList(pod.Annotations[resource.AnnotationModel])
+}
+
+func splitList(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if v := strings.TrimSpace(p); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func containsFold(list []string, value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, v := range list {
+		if strings.EqualFold(strings.TrimSpace(v), value) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchesAnyModel compares a requested model against the node's model/product labels.
+//
+// A trailing "*" is a prefix match so that "A100*" covers "A100-SXM4-80GB" without
+// requiring the operator to know every SKU string a vendor might print.
+func matchesAnyModel(wanted []string, have ...string) bool {
+	for _, group := range wanted {
+		// A value may itself be a list ("H100,A100"): splitting here keeps the
+		// matcher correct no matter how the caller split the annotation.
+		for _, w := range splitList(group) {
+			for _, h := range have {
+				if h == "" {
+					continue
+				}
+				if strings.HasSuffix(w, "*") {
+					if strings.HasPrefix(strings.ToUpper(h), strings.ToUpper(strings.TrimSuffix(w, "*"))) {
+						return true
+					}
+					continue
+				}
+				if strings.EqualFold(strings.TrimSpace(w), h) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func joinList(values []string) string { return strings.Join(values, ",") }
 
 // nodesByName fetches nodes when the scheduler sends only names (the common case
 // for large clusters, where shipping full Node objects is wasteful).

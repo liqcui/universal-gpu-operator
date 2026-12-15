@@ -51,15 +51,44 @@ type ImageSpec struct {
 	Validator string `json:"validator,omitempty"`
 }
 
-// CompatibilitySpec controls native resource aliases (ADR-0001).
+// ResourceMode decides which resource names a node advertises.
+//
+// A card is advertised under exactly one name per node. Publishing two names for
+// the same card makes kubelet report twice the capacity, and then two pods — one
+// asking for each name — can be handed the same card. That is why this is a mode
+// and not two independent booleans.
+type ResourceMode string
+
+const (
+	// ResourceModeNative (default) advertises each vendor's own names:
+	// nvidia.com/gpu, amd.com/gpu, huawei.com/Ascend910, alibabacloud.com/ppu,
+	// gpu.intel.com/i915|xe, metax-tech.com/gpu.
+	//
+	// It is the default because the resource name is what carries vendor and SKU
+	// semantics: an inference service pinned to nvidia.com/gpu must not silently
+	// land on a PPU. Model-level constraints ride on the labels the labeler
+	// writes (accelerator.com/model, ...), see docs/architecture/0007.
+	ResourceModeNative ResourceMode = "native"
+	// ResourceModeUnified advertises accelerator.com/gpu for every card. Vendor
+	// names are not advertised at all in this mode; use RewriteAliases to keep
+	// old manifests schedulable.
+	ResourceModeUnified ResourceMode = "unified"
+)
+
+// CompatibilitySpec controls the resource-name model (ADR-0001).
 type CompatibilitySpec struct {
-	// PublishNativeResources makes the plugin advertise e.g. nvidia.com/gpu in
-	// addition to the unified resource. Off by default because a second resource
-	// name makes the scheduler see twice the capacity.
+	// Mode is native (default) or unified.
+	// +kubebuilder:validation:Enum=native;unified
 	// +optional
-	PublishNativeResources bool `json:"publishNativeResources,omitempty"`
-	// Aliases maps a native resource name to the unified one, used by the
-	// admission webhook to rewrite pod specs.
+	Mode ResourceMode `json:"mode,omitempty"`
+	// RewriteAliases makes the admission webhook rewrite native resource names
+	// into the unified one. Only honoured in unified mode: in native mode the
+	// native name is the contract, and rewriting it would make a perfectly
+	// schedulable pod unschedulable.
+	// +optional
+	RewriteAliases bool `json:"rewriteAliases,omitempty"`
+	// Aliases overrides the rewrite table (default: every name the adapters
+	// declare). A target is always the unified resource.
 	// +optional
 	Aliases map[string]string `json:"aliases,omitempty"`
 }

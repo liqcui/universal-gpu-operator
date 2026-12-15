@@ -69,10 +69,9 @@ spec:
                 unifiedResource:
                   type: string
                   description: >-
-                    The only resource the device plugin advertises. Defaults to
-                    accelerator.com/gpu. Changing it after devices are advertised
-                    leaves stale capacity on existing nodes until the node agent
-                    restarts.
+                    The aggregate resource used in unified mode. Defaults to
+                    accelerator.com/gpu. In the default native mode it is not
+                    advertised at all; the vendor names are.
                   default: accelerator.com/gpu
                 namespace:
                   type: string
@@ -89,13 +88,29 @@ spec:
                 compatibility:
                   type: object
                   properties:
-                    publishNativeResources:
+                    mode:
+                      type: string
+                      enum:
+                        - native
+                        - unified
+                      default: native
+                      description: >-
+                        Which resource names a node advertises. native (default)
+                        uses each vendor's own names (nvidia.com/gpu, amd.com/gpu,
+                        huawei.com/Ascend910, alibabacloud.com/ppu,
+                        gpu.intel.com/i915|xe, metax-tech.com/gpu) because the name
+                        carries the vendor and SKU semantics a workload pins to.
+                        unified advertises accelerator.com/gpu for every card
+                        instead. Either way a card is advertised under exactly one
+                        name: two names for one card make kubelet account for two
+                        units, and two pods can be handed the same card.
+                    rewriteAliases:
                       type: boolean
                       description: >-
-                        Also advertise vendor-native resource names (nvidia.com/gpu,
-                        alibabacloud.com/ppu, ...). Off by default: two resource
-                        names for one card makes the scheduler see double capacity
-                        unless the webhook also rewrites every pod.
+                        Have the admission webhook rewrite native resource names to
+                        the unified one. Only honoured in unified mode; in native
+                        mode the native name is the contract, and rewriting it
+                        would move a workload onto hardware it did not ask for.
                     aliases:
                       type: object
                       additionalProperties:

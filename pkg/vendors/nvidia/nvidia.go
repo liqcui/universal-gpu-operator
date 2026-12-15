@@ -17,7 +17,7 @@ import (
 	"github.com/liqcui/universal-gpu-operator/pkg/driver"
 	"github.com/liqcui/universal-gpu-operator/pkg/resource"
 	"github.com/liqcui/universal-gpu-operator/pkg/runtime"
-	"github.com/liqcui/universal-gpu-operator/pkg/vendor"
+	"github.com/liqcui/universal-gpu-operator/pkg/vendors"
 )
 
 const pciVendorID = "10de"
@@ -29,29 +29,29 @@ var migCapable = map[string]bool{
 	"H800": true, "B200": true, "GH200": true, "A800": false,
 }
 
-// Adapter implements vendor.Vendor.
+// Adapter implements vendors.Vendor.
 type Adapter struct{}
 
 // New returns the adapter. Registration happens in init so that importing
 // pkg/vendor/all is enough.
 func New() *Adapter { return &Adapter{} }
 
-func init() { vendor.Register(New()) }
+func init() { vendors.Register(New()) }
 
-// ID implements vendor.Vendor.
-func (a *Adapter) ID() vendor.ID { return vendor.NVIDIA }
+// ID implements vendors.Vendor.
+func (a *Adapter) ID() vendors.ID { return vendors.NVIDIA }
 
-// DisplayName implements vendor.Vendor.
+// DisplayName implements vendors.Vendor.
 func (a *Adapter) DisplayName() string { return "NVIDIA GPU" }
 
-// Match implements vendor.Vendor.
+// Match implements vendors.Vendor.
 func (a *Adapter) Match(d discovery.PCIDevice) bool {
 	return d.VendorID == pciVendorID && discovery.MatchClassPrefix(d.Class, "03")
 }
 
-// Capabilities implements vendor.Vendor.
-func (a *Adapter) Capabilities() vendor.Capabilities {
-	return vendor.Capabilities{
+// Capabilities implements vendors.Vendor.
+func (a *Adapter) Capabilities() vendors.Capabilities {
+	return vendors.Capabilities{
 		NeedsRuntimeHook: true, // nvidia-container-toolkit rewrites the OCI spec
 		CDI:              true,
 		MIG:              true, // per-SKU; refined per device in Enumerate
@@ -62,16 +62,16 @@ func (a *Adapter) Capabilities() vendor.Capabilities {
 	}
 }
 
-// Driver implements vendor.Vendor.
-func (a *Adapter) Driver() vendor.DriverProvider {
+// Driver implements vendors.Vendor.
+func (a *Adapter) Driver() vendors.DriverProvider {
 	return driver.Inspector{
 		Modules:       []string{"nvidia", "nvidia_uvm"},
 		VersionModule: "nvidia",
 	}
 }
 
-// Runtime implements vendor.Vendor.
-func (a *Adapter) Runtime() vendor.RuntimeProvider {
+// Runtime implements vendors.Vendor.
+func (a *Adapter) Runtime() vendors.RuntimeProvider {
 	return runtime.BinaryChecker{
 		Name: "nvidia-container-toolkit",
 		Binaries: []string{
@@ -81,8 +81,8 @@ func (a *Adapter) Runtime() vendor.RuntimeProvider {
 	}
 }
 
-// Enumerate implements vendor.Vendor.
-func (a *Adapter) Enumerate(ctx context.Context, in vendor.EnumerateInput) ([]vendor.Device, error) {
+// Enumerate implements vendors.Vendor.
+func (a *Adapter) Enumerate(ctx context.Context, in vendors.EnumerateInput) ([]vendors.Device, error) {
 	matched := make([]discovery.PCIDevice, 0, 8)
 	for _, p := range in.Discovery.PCI {
 		if a.Match(p) {
@@ -97,15 +97,15 @@ func (a *Adapter) Enumerate(ctx context.Context, in vendor.EnumerateInput) ([]ve
 	ctlPresent := discovery.Exists(filepath.Join(in.DevRoot, "nvidiactl"))
 	uvmPresent := discovery.Exists(filepath.Join(in.DevRoot, "nvidia-uvm"))
 
-	devices := make([]vendor.Device, 0, len(matched))
+	devices := make([]vendors.Device, 0, len(matched))
 	for i, p := range matched {
-		d := vendor.Device{
-			Vendor: vendor.NVIDIA,
+		d := vendors.Device{
+			Vendor: vendors.NVIDIA,
 			BDF:    p.BDF,
 			Index:  i,
 			NUMA:   p.NUMANode,
-			Health: vendor.HealthHealthy,
-			Capabilities: vendor.Capabilities{
+			Health: vendors.HealthHealthy,
+			Capabilities: vendors.Capabilities{
 				NeedsRuntimeHook: true,
 				MIG:              false,
 			},
@@ -136,7 +136,7 @@ func (a *Adapter) Enumerate(ctx context.Context, in vendor.EnumerateInput) ([]ve
 		if discovery.Exists(cardNode) {
 			d.DevNodes = append(d.DevNodes, cardNode)
 		} else {
-			d.Health = vendor.HealthUnknown
+			d.Health = vendors.HealthUnknown
 			d.Reason = "expected device node " + cardNode + " is absent"
 		}
 		if ctlPresent {
@@ -147,7 +147,7 @@ func (a *Adapter) Enumerate(ctx context.Context, in vendor.EnumerateInput) ([]ve
 		}
 
 		if !ctlPresent || !uvmPresent {
-			d.Health = vendor.HealthUnknown
+			d.Health = vendors.HealthUnknown
 			d.Reason = "shared control/uvm nodes missing (nvidiactl or nvidia-uvm)"
 		}
 
@@ -172,15 +172,23 @@ func (a *Adapter) Enumerate(ctx context.Context, in vendor.EnumerateInput) ([]ve
 	return devices, nil
 }
 
-// Labels implements vendor.Vendor.
+// Labels implements vendors.Vendor.
 //
 // Vendor-native labels are added per device in Enumerate. Anything cluster-wide
 // and vendor-neutral (count, model, memory) is the labeler's job, not ours.
-func (a *Adapter) Labels(devices []vendor.Device) map[string]string { return map[string]string{} }
+func (a *Adapter) Labels(devices []vendors.Device) map[string]string { return map[string]string{} }
 
-// Collect implements vendor.Vendor. See the package comment.
-func (a *Adapter) Collect(context.Context, []vendor.Device) ([]vendor.Metric, error) {
-	return nil, vendor.ErrUnsupported
+// NativeResources implements vendors.NativeResourceProvider.
+func (a *Adapter) NativeResources() []string { return []string{"nvidia.com/gpu"} }
+
+// PCIMatch implements vendors.MatchDescriber.
+func (a *Adapter) PCIMatch() vendors.PCIMatch {
+	return vendors.PCIMatch{VendorIDs: []string{pciVendorID}, Classes: discovery.DisplayClasses}
+}
+
+// Collect implements vendors.Vendor. See the package comment.
+func (a *Adapter) Collect(context.Context, []vendors.Device) ([]vendors.Metric, error) {
+	return nil, vendors.ErrUnsupported
 }
 
 // normalizeSKU strips trailing MIG/PCI suffixes: "NVIDIA A100-SXM4-80GB" -> "A100".

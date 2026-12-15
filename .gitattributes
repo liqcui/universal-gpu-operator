@@ -1,0 +1,23 @@
+# Normalize line endings so a Windows checkout does not break Linux targets.
+#
+# This matters concretely here: the Makefile, the Dockerfiles and the shell
+# snippets in deploy/webhook are consumed by Linux tooling, and a CRLF Makefile
+# fails with "missing separator" while a CRLF shebang fails with
+# "bad interpreter: /bin/bash^M".
+* text=auto eol=lf
+
+*.go    text eol=lf
+*.mod   text eol=lf
+*.sum   text eol=lf
+*.yaml  text eol=lf
+*.yml   text eol=lf
+*.md    text eol=lf
+*.sh    text eol=lf
+Makefile     text eol=lf
+Dockerfile*  text eol=lf
+
+# Binary artifacts are not text.
+*.png  binary
+*.jpg  binary
+*.tar  binary
+*.zip  binary

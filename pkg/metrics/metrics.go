@@ -15,27 +15,34 @@ import (
 	"sync"
 	"time"
 
-	"github.com/liqcui/universal-gpu-operator/pkg/vendor"
+	"github.com/liqcui/universal-gpu-operator/pkg/vendors"
 )
 
-// Alias maps our canonical metric name to a DCGM-compatible alias.
+// Alias maps our canonical metric name to a DCGM field name.
 //
-// Only names with a defensible semantic mapping are aliased. Inventing a mapping
-// for "xid errors" on a non-NVIDIA card would produce a dashboard that looks right
-// and means nothing.
+// Only exact semantic *and unit* matches are aliased. Two rules follow from that:
+//
+//   - memory is NOT aliased. Our canonical metric is in bytes, DCGM's
+//     DCGM_FI_DEV_FB_TOTAL/FB_USED are in MiB; pointing a dashboard panel at an
+//     alias with a different unit is worse than having no alias at all.
+//   - ECC is not aliased to XID. An uncorrected ECC count and an XID error count
+//     are different events; the previous mapping made a clean-looking graph that
+//     answered a different question.
 var Alias = map[string]string{
-	"accelerator_memory_total_bytes":          "DCGM_FI_DEV_FB_TOTAL",
-	"accelerator_memory_used_bytes":           "DCGM_FI_DEV_FB_USED",
-	"accelerator_utilization_percent":         "DCGM_FI_DEV_GPU_UTIL",
-	"accelerator_temperature_celsius":         "DCGM_FI_DEV_GPU_TEMP",
-	"accelerator_ecc_uncorrected_total":       "DCGM_FI_DEV_XID_ERRORS",
+	"accelerator_utilization_percent":   "DCGM_FI_DEV_GPU_UTIL",
+	"accelerator_temperature_celsius":   "DCGM_FI_DEV_GPU_TEMP",
+	"accelerator_ecc_uncorrected_total": "DCGM_FI_DEV_ECC_DBE_VOL_TOTAL",
 }
 
 // Snapshot is what /metrics exposes.
 type Snapshot struct {
-	Devices     []vendor.Device
-	Metrics     []vendor.Metric
-	VendorError map[vendor.ID]string
+	Devices []vendors.Device
+	Metrics []vendors.Metric
+	// VendorReady carries one entry per *detected* vendor, ready or not, so a
+	// vendor that recovers does not silently lose its series from the exposition
+	// (a missing series looks identical to "this node never had that vendor").
+	VendorReady map[vendors.ID]bool
+	VendorError map[vendors.ID]string
 	ScrapeError string
 	UpdatedAt   time.Time
 }
@@ -86,29 +93,40 @@ func render(s Snapshot) string {
 	header(&b, "accelerator_exporter_up", "1 when the last discovery produced a snapshot, 0 otherwise.")
 	metric(&b, "accelerator_exporter_up", up)
 	header(&b, "accelerator_devices_total", "Allocatable accelerators on this node, all vendors.")
-	metric(&b, "accelerator_devices_total", float64(len(vendor.Allocatable(s.Devices))))
+	metric(&b, "accelerator_devices_total", float64(len(vendors.Allocatable(s.Devices))))
 
-	header(&b, "accelerator_vendor_ready", "1 when the vendor's driver/runtime is ready on this node.", "vendor", "reason")
-	keys := make([]string, 0, len(s.VendorError))
+	header(&b, "accelerator_vendor_ready", "1 when the vendor's driver/runtime is ready on this node; labels: vendor, reason.")
+	seenVendors := map[vendors.ID]bool{}
+	keys := make([]string, 0, len(s.VendorReady)+len(s.VendorError))
+	for k := range s.VendorReady {
+		if !seenVendors[k] {
+			seenVendors[k] = true
+			keys = append(keys, string(k))
+		}
+	}
 	for k := range s.VendorError {
-		keys = append(keys, string(k))
+		if !seenVendors[k] {
+			seenVendors[k] = true
+			keys = append(keys, string(k))
+		}
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		v := 1.0
-		if s.VendorError[vendor.ID(k)] != "" {
-			v = 0
+		id := vendors.ID(k)
+		v := 0.0
+		if s.VendorReady[id] {
+			v = 1
 		}
-		metric(&b, "accelerator_vendor_ready", v, "vendor", k, "reason", s.VendorError[vendor.ID(k)])
+		metric(&b, "accelerator_vendor_ready", v, "vendor", k, "reason", s.VendorError[id])
 	}
 
-	header(&b, "accelerator_device_health", "1 Healthy, 0.5 Degraded, 0 otherwise.", "vendor", "device", "uuid", "model", "status")
+	header(&b, "accelerator_device_health", "1 Healthy, 0.5 Degraded, 0 otherwise; labels: vendor, device, uuid, model, status.")
 	for _, d := range s.Devices {
 		val := 0.0
 		switch d.Health {
-		case vendor.HealthHealthy:
+		case vendors.HealthHealthy:
 			val = 1
-		case vendor.HealthDegraded:
+		case vendors.HealthDegraded:
 			val = 0.5
 		}
 		metric(&b, "accelerator_device_health", val,
@@ -140,14 +158,14 @@ func render(s Snapshot) string {
 	return b.String()
 }
 
-func defaultHelp(m vendor.Metric) string {
+func defaultHelp(m vendors.Metric) string {
 	if m.Help != "" {
 		return m.Help
 	}
 	return "accelerator metric reported by the " + describe(m) + " adapter."
 }
 
-func describe(m vendor.Metric) string {
+func describe(m vendors.Metric) string {
 	if v, ok := m.Labels["vendor"]; ok {
 		return v
 	}
@@ -182,7 +200,10 @@ func metric(b *strings.Builder, name string, value float64, labels ...string) {
 			if i > 0 {
 				b.WriteString(",")
 			}
-			fmt.Fprintf(b, `%s=%q`, labels[i], escape(labels[i+1]))
+			// The value is already escaped; %q would escape the backslashes a
+			// second time and produce a label value that no longer matches what
+			// the adapter reported.
+			fmt.Fprintf(b, `%s="%s"`, labels[i], escape(labels[i+1]))
 		}
 		b.WriteString("}")
 	}

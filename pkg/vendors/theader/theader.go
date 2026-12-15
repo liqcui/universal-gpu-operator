@@ -23,7 +23,7 @@ import (
 	"github.com/liqcui/universal-gpu-operator/pkg/discovery"
 	"github.com/liqcui/universal-gpu-operator/pkg/driver"
 	"github.com/liqcui/universal-gpu-operator/pkg/runtime"
-	"github.com/liqcui/universal-gpu-operator/pkg/vendor"
+	"github.com/liqcui/universal-gpu-operator/pkg/vendors"
 )
 
 const (
@@ -34,21 +34,21 @@ const (
 	ctlNode  = "alixpu_ctl"
 )
 
-// Adapter implements vendor.Vendor.
+// Adapter implements vendors.Vendor.
 type Adapter struct{}
 
 // New returns the adapter.
 func New() *Adapter { return &Adapter{} }
 
-func init() { vendor.Register(New()) }
+func init() { vendors.Register(New()) }
 
-// ID implements vendor.Vendor.
-func (a *Adapter) ID() vendor.ID { return vendor.THead }
+// ID implements vendors.Vendor.
+func (a *Adapter) ID() vendors.ID { return vendors.THead }
 
-// DisplayName implements vendor.Vendor.
+// DisplayName implements vendors.Vendor.
 func (a *Adapter) DisplayName() string { return "T-Head Zhenwu PPU" }
 
-// Match implements vendor.Vendor.
+// Match implements vendors.Vendor.
 func (a *Adapter) Match(d discovery.PCIDevice) bool {
 	if d.VendorID != pciVendorID {
 		return false
@@ -58,9 +58,9 @@ func (a *Adapter) Match(d discovery.PCIDevice) bool {
 	return discovery.MatchClassPrefix(d.Class, "03")
 }
 
-// Capabilities implements vendor.Vendor.
-func (a *Adapter) Capabilities() vendor.Capabilities {
-	return vendor.Capabilities{
+// Capabilities implements vendors.Vendor.
+func (a *Adapter) Capabilities() vendors.Capabilities {
+	return vendors.Capabilities{
 		NeedsRuntimeHook: false, // no container-runtime hook; /dev injection only
 		CDI:              false,
 		MIG:              false, // only 810E/610E have hardware MIG; not exposed here
@@ -71,16 +71,16 @@ func (a *Adapter) Capabilities() vendor.Capabilities {
 	}
 }
 
-// Driver implements vendor.Vendor.
-func (a *Adapter) Driver() vendor.DriverProvider {
+// Driver implements vendors.Vendor.
+func (a *Adapter) Driver() vendors.DriverProvider {
 	return driver.Inspector{
 		Modules:       []string{"alipci", "alixpu", "alixpu_peermem"},
 		VersionModule: "alixpu",
 	}
 }
 
-// Runtime implements vendor.Vendor.
-func (a *Adapter) Runtime() vendor.RuntimeProvider { return runtime.None{} }
+// Runtime implements vendors.Vendor.
+func (a *Adapter) Runtime() vendors.RuntimeProvider { return runtime.None{} }
 
 type procEntry struct {
 	dir   string
@@ -91,18 +91,18 @@ type procEntry struct {
 	minor int
 }
 
-// Enumerate implements vendor.Vendor.
-func (a *Adapter) Enumerate(ctx context.Context, in vendor.EnumerateInput) ([]vendor.Device, error) {
+// Enumerate implements vendors.Vendor.
+func (a *Adapter) Enumerate(ctx context.Context, in vendors.EnumerateInput) ([]vendors.Device, error) {
 	entries := readProc(in.ProcRoot)
 	if len(entries) == 0 {
-		return nil, vendor.ErrNotReady
+		return nil, vendors.ErrNotReady
 	}
 
 	base := filepath.Join(in.DevRoot, baseNode)
 	ctl := filepath.Join(in.DevRoot, ctlNode)
 	sharedOK := discovery.Exists(base) && discovery.Exists(ctl)
 	if !sharedOK {
-		return nil, fmt.Errorf("%w: /dev/%s and /dev/%s are both required", vendor.ErrNotReady, baseNode, ctlNode)
+		return nil, fmt.Errorf("%w: /dev/%s and /dev/%s are both required", vendors.ErrNotReady, baseNode, ctlNode)
 	}
 
 	pciByBDF := map[string]discovery.PCIDevice{}
@@ -112,20 +112,32 @@ func (a *Adapter) Enumerate(ctx context.Context, in vendor.EnumerateInput) ([]ve
 		}
 	}
 
+	// Only this vendor's per-card nodes may be candidates. Keying every character
+	// device in /dev by minor (the earlier behaviour) let a card whose suffix rule
+	// pointed at minor 5 bind to /dev/tty5 — a container would then start with a
+	// terminal instead of a PPU and every ioctl would fail somewhere unrelated.
 	byMinor := map[uint32]discovery.DevNode{}
+	perCard := 0
 	for _, dn := range in.Discovery.DevNodes {
+		if !isPerCardNode(filepath.Base(dn.Path)) {
+			continue
+		}
+		perCard++
 		byMinor[dn.Minor] = dn
 	}
+	if perCard == 0 {
+		return nil, fmt.Errorf("%w: no per-card %s_ppu* node in /dev", vendors.ErrNotReady, baseNode)
+	}
 
-	devices := make([]vendor.Device, 0, len(entries))
+	devices := make([]vendors.Device, 0, len(entries))
 	for i, e := range entries {
-		d := vendor.Device{
-			Vendor: vendor.THead,
+		d := vendors.Device{
+			Vendor: vendors.THead,
 			BDF:    e.bdf,
 			Index:  i,
 			Model:  e.model,
 			NUMA:   -1,
-			Health: vendor.HealthHealthy,
+			Health: vendors.HealthHealthy,
 			DevNodes: []string{
 				base,
 				ctl,
@@ -149,7 +161,7 @@ func (a *Adapter) Enumerate(ctx context.Context, in vendor.EnumerateInput) ([]ve
 		if dn, reason := resolveDevNode(e, byMinor); dn != nil {
 			d.DevNodes = append([]string{dn.Path}, d.DevNodes...)
 		} else {
-			d.Health = vendor.HealthUnknown
+			d.Health = vendors.HealthUnknown
 			d.Reason = reason
 		}
 
@@ -160,31 +172,39 @@ func (a *Adapter) Enumerate(ctx context.Context, in vendor.EnumerateInput) ([]ve
 	return devices, nil
 }
 
-// Labels implements vendor.Vendor.
-func (a *Adapter) Labels(devices []vendor.Device) map[string]string {
+// Labels implements vendors.Vendor.
+func (a *Adapter) Labels(devices []vendors.Device) map[string]string {
 	return map[string]string{"ppu.example.com/vendor": "t-head"}
 }
 
-// Collect implements vendor.Vendor.
-func (a *Adapter) Collect(_ context.Context, devices []vendor.Device) ([]vendor.Metric, error) {
-	out := make([]vendor.Metric, 0, len(devices)*4)
+// NativeResources implements vendors.NativeResourceProvider.
+func (a *Adapter) NativeResources() []string { return []string{"alibabacloud.com/ppu"} }
+
+// PCIMatch implements vendors.MatchDescriber.
+func (a *Adapter) PCIMatch() vendors.PCIMatch {
+	return vendors.PCIMatch{VendorIDs: []string{pciVendorID}, Classes: discovery.DisplayClasses}
+}
+
+// Collect implements vendors.Vendor.
+func (a *Adapter) Collect(_ context.Context, devices []vendors.Device) ([]vendors.Metric, error) {
+	out := make([]vendors.Metric, 0, len(devices)*4)
 	for _, d := range devices {
 		l := map[string]string{"device": fmt.Sprintf("%d", d.Index), "uuid": d.UUID, "model": d.Model}
 		if d.MemoryMiB > 0 {
-			out = append(out, vendor.Metric{Name: "accelerator_memory_total_bytes", Value: float64(d.MemoryMiB) * 1024 * 1024, Labels: l})
+			out = append(out, vendors.Metric{Name: "accelerator_memory_total_bytes", Value: float64(d.MemoryMiB) * 1024 * 1024, Labels: l})
 		}
 		if d.Usage == nil {
 			continue
 		}
 		out = append(out,
-			vendor.Metric{Name: "accelerator_memory_used_bytes", Value: float64(d.Usage.MemoryUsedMiB) * 1024 * 1024, Labels: l},
-			vendor.Metric{Name: "accelerator_utilization_percent", Value: float64(d.Usage.UtilizationPct), Labels: l},
-			vendor.Metric{Name: "accelerator_temperature_celsius", Value: float64(d.Usage.TemperatureC), Labels: l},
-			vendor.Metric{Name: "accelerator_ecc_uncorrected_total", Value: float64(d.Usage.ECCErrors), Labels: l},
+			vendors.Metric{Name: "accelerator_memory_used_bytes", Value: float64(d.Usage.MemoryUsedMiB) * 1024 * 1024, Labels: l},
+			vendors.Metric{Name: "accelerator_utilization_percent", Value: float64(d.Usage.UtilizationPct), Labels: l},
+			vendors.Metric{Name: "accelerator_temperature_celsius", Value: float64(d.Usage.TemperatureC), Labels: l},
+			vendors.Metric{Name: "accelerator_ecc_uncorrected_total", Value: float64(d.Usage.ECCErrors), Labels: l},
 		)
 	}
 	if len(out) == 0 {
-		return nil, vendor.ErrUnsupported
+		return nil, vendors.ErrUnsupported
 	}
 	return out, nil
 }
@@ -268,7 +288,7 @@ func resolveDevNode(e procEntry, byMinor map[uint32]discovery.DevNode) (*discove
 	return nil, "driver did not report device major and no suffix matched"
 }
 
-func enrichWithSMI(ctx context.Context, devices []vendor.Device, smiPath string) {
+func enrichWithSMI(ctx context.Context, devices []vendors.Device, smiPath string) {
 	if smiPath == "" {
 		return
 	}
@@ -285,7 +305,7 @@ func enrichWithSMI(ctx context.Context, devices []vendor.Device, smiPath string)
 		if !ok {
 			continue
 		}
-		devices[i].Usage = &vendor.Usage{
+		devices[i].Usage = &vendors.Usage{
 			MemoryUsedMiB:  r.memUsed,
 			UtilizationPct: r.util,
 			TemperatureC:   r.temp,
@@ -294,8 +314,8 @@ func enrichWithSMI(ctx context.Context, devices []vendor.Device, smiPath string)
 		if devices[i].MemoryMiB == 0 && r.memTotal > 0 {
 			devices[i].MemoryMiB = r.memTotal
 		}
-		if r.ecc > 0 && devices[i].Health == vendor.HealthHealthy {
-			devices[i].Health = vendor.HealthUnhealthy
+		if r.ecc > 0 && devices[i].Health == vendors.HealthHealthy {
+			devices[i].Health = vendors.HealthUnhealthy
 			devices[i].Reason = fmt.Sprintf("uncorrected ECC %d", r.ecc)
 		}
 	}
@@ -311,6 +331,21 @@ func normalizeBDF(s string) string {
 
 func looksLikeBDF(s string) bool {
 	return len(s) >= 12 && strings.Count(s, ":") == 2 && strings.Contains(s, ".")
+}
+
+// isPerCardNode accepts the two on-disk naming conventions observed for PPU
+// device nodes (/dev/alixpu_ppu3 and /dev/alixpu3) and rejects the shared control
+// nodes plus everything else in /dev.
+func isPerCardNode(base string) bool {
+	if strings.HasPrefix(base, baseNode+"_ppu") {
+		return true
+	}
+	rest := strings.TrimPrefix(base, baseNode)
+	if rest == base || rest == "" {
+		return false
+	}
+	_, err := strconv.Atoi(rest)
+	return err == nil
 }
 
 func firstField(s string) string {

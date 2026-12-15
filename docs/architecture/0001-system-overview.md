@@ -16,13 +16,13 @@
         │ 只认 CRD 与节点标签
 节点平面 (Node Plane)
   discovery → vendor.Detect → driver.Ensure → runtime.Ensure → 上报/打标/指标/拓扑
-        │ 只认 pkg/vendor 接口
+        │ 只认 pkg/vendors 接口
 厂商平面 (Vendor Plane)
   nvidia / amd / theader / metax / ascend
         │ 纯硬件描述，不 import client-go
 ```
 
-三平面之间的依赖是单向的：控制面不知道 `pkg/vendor` 的存在（它只读 `AcceleratorNodeProfile`）；节点面只依赖 `vendor.Vendor` 接口；适配器只依赖 `pkg/vendor` 的公共类型与 `pkg/discovery` 的 `PCIDevice`。
+三平面之间的依赖是单向的：控制面不知道 `pkg/vendors` 的存在（它只读 `AcceleratorNodeProfile`）；节点面只依赖 `vendor.Vendor` 接口；适配器只依赖 `pkg/vendors` 的公共类型与 `pkg/discovery` 的 `PCIDevice`。
 
 **这条"控制面不认识 vendor"的性质是可验证的**：`internal/controller` 里没有任何 `vendors/` 的 import。做 code review 时用 `go list -deps` 一查就知道有没有破。
 

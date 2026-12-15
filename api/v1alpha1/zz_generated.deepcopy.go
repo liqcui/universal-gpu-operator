@@ -55,8 +55,6 @@ func (in *VendorSpec) DeepCopyInto(out *VendorSpec) {
 		b := *in.Enabled
 		out.Enabled = &b
 	}
-	out.Args = copyStringSlice(in.Args)
-	out.Env = copyStringMap(in.Env)
 }
 
 // DeepCopy creates a new VendorSpec.
@@ -115,19 +113,6 @@ func (in *DriverPolicy) DeepCopy() *DriverPolicy {
 }
 
 // DeepCopyInto copies the receiver into out.
-func (in *RuntimePolicy) DeepCopyInto(out *RuntimePolicy) { *out = *in }
-
-// DeepCopy creates a new RuntimePolicy.
-func (in *RuntimePolicy) DeepCopy() *RuntimePolicy {
-	if in == nil {
-		return nil
-	}
-	out := new(RuntimePolicy)
-	*out = *in
-	return out
-}
-
-// DeepCopyInto copies the receiver into out.
 func (in *SchedulingSpec) DeepCopyInto(out *SchedulingSpec) { *out = *in }
 
 // DeepCopy creates a new SchedulingSpec.
@@ -146,7 +131,6 @@ func (in *AcceleratorClusterPolicySpec) DeepCopyInto(out *AcceleratorClusterPoli
 	out.Images = in.Images
 	in.Compatibility.DeepCopyInto(&out.Compatibility)
 	in.Driver.DeepCopyInto(&out.Driver)
-	out.Runtime = in.Runtime
 	out.Scheduling = in.Scheduling
 
 	if in.Components != nil {

@@ -7,14 +7,18 @@ import (
 	"sort"
 	"strings"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/liqcui/universal-gpu-operator/api/v1alpha1"
+	"github.com/liqcui/universal-gpu-operator/pkg/discovery"
 	"github.com/liqcui/universal-gpu-operator/pkg/resource"
 	"github.com/liqcui/universal-gpu-operator/pkg/topology"
+	"github.com/liqcui/universal-gpu-operator/pkg/vendors"
 )
 
 // resolved holds the values every component render needs, computed once per
@@ -27,6 +31,61 @@ type resolved struct {
 	labelerImage  string
 	validatorImg  string
 	args          []string
+	// policy is kept so component renderers can honour per-component overrides
+	// (image/args/env) without re-reading the object.
+	policy *v1alpha1.AcceleratorClusterPolicy
+}
+
+// componentSpec returns the override block for one component, or the zero value.
+func (r resolved) componentSpec(name string) v1alpha1.ComponentSpec {
+	if r.policy == nil {
+		return v1alpha1.ComponentSpec{}
+	}
+	return r.policy.Spec.Components[name]
+}
+
+// withComponentOverrides appends the per-component args and applies the image
+// override. Every earlier version of this file accepted these fields in the CRD
+// and then ignored them, which is worse than not having them: an operator who sets
+// components.validator.image expects that image to run.
+func (r resolved) withComponentOverrides(name, defaultImage string, args []string) (string, []string) {
+	spec := r.componentSpec(name)
+	if spec.Image != "" {
+		defaultImage = spec.Image
+	}
+	// An explicit version pins the tag of the resolved image.
+	if spec.Version != "" {
+		defaultImage = withTag(defaultImage, spec.Version)
+	}
+	out := make([]string, 0, len(args)+len(spec.Args))
+	out = append(out, args...)
+	out = append(out, spec.Args...)
+	return defaultImage, out
+}
+
+// withTag replaces the tag of an image reference, keeping any registry port.
+func withTag(image, tag string) string {
+	colon := strings.LastIndex(image, ":")
+	slash := strings.LastIndex(image, "/")
+	if colon > slash {
+		return image[:colon] + ":" + tag
+	}
+	return image + ":" + tag
+}
+
+// componentEnv flattens per-component env into the DaemonSet env map.
+func envWithComponent(base map[string]string, spec v1alpha1.ComponentSpec) map[string]string {
+	if len(spec.Env) == 0 {
+		return base
+	}
+	out := make(map[string]string, len(base)+len(spec.Env))
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range spec.Env {
+		out[k] = v
+	}
+	return out
 }
 
 // comp is one component. Closures instead of an interface because each has
@@ -119,37 +178,41 @@ sources:
 		"nfd-worker.conf": conf,
 	})
 
-	// One rule per vendor. Keeping them separate means a vendor failure is
-	// diagnosable per vendor instead of "the accelerator rule did not match".
-	rules := []struct {
-		name    string
-		vendor  string
-		pciIDs  []string
-	}{
-		{"nvidia-accelerator", "nvidia", []string{"10de"}},
-		{"amd-accelerator", "amd", []string{"1002"}},
-		{"ascend-accelerator", "ascend", []string{"19e5"}},
-		{"theader-accelerator", "theader", []string{"1ded"}},
-		{"metax-accelerator", "metax", []string{"9999"}},
-	}
-
-	ruleList := make([]interface{}, 0, len(rules))
-	for _, rr := range rules {
-		vals := make([]interface{}, 0, len(rr.pciIDs))
-		for _, id := range rr.pciIDs {
-			vals = append(vals, id)
+	// One rule per vendor, generated from the adapters' own PCIMatch descriptions
+	// (see vendors.MatchDescriber). The controller deliberately holds no PCI vendor
+	// ID table: adding a vendor must not edit this file.
+	//
+	// Two filters apply, and both were missing before:
+	//   - a vendor disabled by policy must not get a rule, otherwise
+	//     spec.vendors[x].enabled=false still labels nodes for x and the agent's
+	//     nodeSelector drags it onto hardware it was told to ignore;
+	//   - an adapter that vouches for no ID (an unverified placeholder, e.g. metax
+	//     before 0x9999 is confirmed) publishes an empty match and gets no rule.
+	//
+	// Values carry no "0x" prefix because that is what NFD reports for
+	// pci.device — verified against the NFD source, not assumed.
+	matches := vendors.PCIMatches()
+	ruleList := make([]interface{}, 0, len(matches))
+	for _, id := range sortedMatchIDs(matches) {
+		if !vendorEnabled(p, string(id)) {
+			continue
+		}
+		m := matches[id]
+		classes := m.Classes
+		if len(classes) == 0 {
+			classes = discovery.DisplayClasses
 		}
 		ruleList = append(ruleList, map[string]interface{}{
-			"name": rr.name,
+			"name": string(id) + "-accelerator",
 			"labels": map[string]interface{}{
 				resource.LabelDevice: "true",
-				resource.LabelVendor: rr.vendor,
+				resource.LabelVendor: string(id),
 			},
 			"matchFeatures": []interface{}{map[string]interface{}{
 				"feature": "pci.device",
 				"matchExpressions": map[string]interface{}{
-					"vendor": map[string]interface{}{"op": "In", "value": vals},
-					"class":  map[string]interface{}{"op": "In", "value": []interface{}{"030000", "030200", "038000"}},
+					"vendor": map[string]interface{}{"op": "In", "value": toInterface(m.VendorIDs)},
+					"class":  map[string]interface{}{"op": "In", "value": toInterface(classes)},
 				},
 			}},
 		})
@@ -221,7 +284,7 @@ func (r *PolicyReconciler) statusDriver(ctx context.Context, p *v1alpha1.Acceler
 	}
 	if len(broken) > 0 {
 		sort.Strings(broken)
-		st := status("driver", v1alpha1.StateNotReady, "DriverNotReady", strings.Join(broken, "; "))
+		st := status("driver", v1alpha1.StateNotReady, "DriverNotReady", joinLimited(broken))
 		return st, nil
 	}
 	return status("driver", v1alpha1.StateReady, "None", ""), nil
@@ -250,7 +313,7 @@ func (r *PolicyReconciler) statusRuntime(ctx context.Context, p *v1alpha1.Accele
 	}
 	if len(broken) > 0 {
 		sort.Strings(broken)
-		return status("runtime", v1alpha1.StateNotReady, "RuntimeNotConfigured", strings.Join(broken, "; ")), nil
+		return status("runtime", v1alpha1.StateNotReady, "RuntimeNotConfigured", joinLimited(broken)), nil
 	}
 	if required == 0 {
 		// Vacuous truth, stated as such: no node in this cluster needs a hook.
@@ -293,11 +356,13 @@ func (r *PolicyReconciler) renderAgent(ctx context.Context, p *v1alpha1.Accelera
 		fmt.Sprintf("--publish-native=%t", res.publishNative),
 	}
 	args = append(args, res.args...)
+	image, args := res.withComponentOverrides("devicePlugin", res.agentImage, args)
 
 	ds := BuildDaemonSet(DaemonSetOpts{
 		Name:      "accelerator-agent",
 		Namespace: res.namespace,
-		Image:     res.agentImage,
+		Image:     image,
+		Env:       envWithComponent(nil, res.componentSpec("devicePlugin")),
 		Args:      args,
 		// Only nodes with accelerator PCI functions. Everything downstream
 		// depends on this label; a missing NodeFeatureRule surfaces here as
@@ -335,11 +400,13 @@ func (r *PolicyReconciler) renderLabeler(ctx context.Context, p *v1alpha1.Accele
 		"--metrics-addr=",
 		"--unified-resource=" + res.unified,
 	}
+	image, args := res.withComponentOverrides("labeler", res.labelerImage, args)
 
 	ds := BuildDaemonSet(DaemonSetOpts{
 		Name:           "accelerator-node-labeler",
 		Namespace:      res.namespace,
-		Image:          res.labelerImage,
+		Image:          image,
+		Env:            envWithComponent(nil, res.componentSpec("labeler")),
 		Args:           args,
 		Component:      "labeler",
 		ServiceAccount: LabelerServiceAccount,
@@ -368,18 +435,25 @@ func (r *PolicyReconciler) renderMetrics(ctx context.Context, p *v1alpha1.Accele
 func (r *PolicyReconciler) renderValidator(ctx context.Context, p *v1alpha1.AcceleratorClusterPolicy, res resolved) ([]client.Object, error) {
 	script := `set -e
 echo "devices:"; ls -l /dev | head -40 || true
-test -e /proc/driver/nvidia/gpus 2>/dev/null || true
 echo "validation: a device node from the allocation is expected below"
 for p in /dev/nvidia0 /dev/alixpu_ppu0 /dev/davinci0 /dev/kfd; do [ -e "$p" ] && echo "found $p" && exit 0; done
 echo "no vendor device node visible in the container" >&2
 exit 1`
 
+	image, extraArgs := res.withComponentOverrides("validator", res.validatorImg, nil)
+	args := make([]string, 0, len(extraArgs)+1)
+	args = append(args, extraArgs...)
+	args = append(args, script)
+
 	job := BuildJob(JobOpts{
-		Name:         jobName("validator", res.unified),
+		// The image is part of the name: a Job's pod template is immutable, so a
+		// validator image bump must create a new Job instead of failing to patch
+		// the completed one with "field is immutable".
+		Name:         jobName("validator", res.unified+"|"+image),
 		Namespace:    res.namespace,
-		Image:        res.validatorImg,
+		Image:        image,
 		Command:      []string{"/bin/sh", "-c"},
-		Args:         []string{script},
+		Args:         args,
 		Component:    "validator",
 		ResourceName: res.unified,
 		Count:        1,
@@ -389,7 +463,31 @@ exit 1`
 }
 
 func (r *PolicyReconciler) statusValidator(ctx context.Context, p *v1alpha1.AcceleratorClusterPolicy, res resolved) (v1alpha1.ComponentStatus, error) {
-	return ObserveJob(ctx, r.Client, jobName("validator", res.unified), res.namespace)
+	image, _ := res.withComponentOverrides("validator", res.validatorImg, nil)
+	want := jobName("validator", res.unified+"|"+image)
+	r.pruneValidatorJobs(ctx, res.namespace, want)
+	return ObserveJob(ctx, r.Client, want, res.namespace)
+}
+
+// pruneValidatorJobs removes validator Jobs that this operator owns but no longer
+// desires (the name changes whenever the image does). Without it every image bump
+// leaves a completed Job behind forever, and `kubectl get jobs` becomes a history
+// of the cluster's operator upgrades.
+func (r *PolicyReconciler) pruneValidatorJobs(ctx context.Context, namespace, keep string) {
+	jobs := &batchv1.JobList{}
+	if err := r.List(ctx, jobs, client.InNamespace(namespace), client.MatchingLabels{ComponentLabel: "validator"}); err != nil {
+		return
+	}
+	for i := range jobs.Items {
+		job := &jobs.Items[i]
+		if job.Name == keep || job.Labels[ManagedByLabel] != FieldManager {
+			continue
+		}
+		policy := metav1.DeletePropagationBackground
+		if err := r.Delete(ctx, job, &client.DeleteOptions{PropagationPolicy: &policy}); err != nil {
+			continue
+		}
+	}
 }
 
 // jobName is stable per (kind, resource) so repeat reconciles do not create new
@@ -398,4 +496,65 @@ func jobName(kind, key string) string {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(kind + "|" + key))
 	return fmt.Sprintf("accelerator-%s-%08x", kind, h.Sum32())
+}
+
+// vendorEnabled defaults to true: an absent entry is "use the built-in default",
+// not "disabled".
+func vendorEnabled(p *v1alpha1.AcceleratorClusterPolicy, id string) bool {
+	if p == nil {
+		return true
+	}
+	v, ok := p.Spec.Vendors[id]
+	if !ok || v.Enabled == nil {
+		return true
+	}
+	return *v.Enabled
+}
+
+// sortedMatchIDs keeps the rendered NodeFeatureRule byte-stable across reconciles.
+// An unstable order would rewrite the object every 30s and burn etcd writes for
+// nothing.
+func sortedMatchIDs(m map[vendors.ID]vendors.PCIMatch) []vendors.ID {
+	ids := make([]vendors.ID, 0, len(m))
+	for id := range m {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids
+}
+
+func toInterface(values []string) []interface{} {
+	out := make([]interface{}, 0, len(values))
+	for _, v := range values {
+		out = append(out, v)
+	}
+	return out
+}
+
+// maxStatusMessage bounds a component status message.
+//
+// A per-node string joined over a 2000-node cluster produces a status object that
+// can exceed the ~1.5MB object limit, at which point the *policy status update*
+// fails and the whole policy goes stale — a fleet-scale failure caused by wanting
+// to be helpful in a message field.
+const maxStatusMessage = 1024
+
+func joinLimited(items []string) string {
+	const sep = "; "
+	var b strings.Builder
+	omitted := 0
+	for _, s := range items {
+		if b.Len()+len(s)+len(sep) > maxStatusMessage {
+			omitted++
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteString(sep)
+		}
+		b.WriteString(s)
+	}
+	if omitted > 0 {
+		fmt.Fprintf(&b, "%s(+%d more)", sep, omitted)
+	}
+	return b.String()
 }

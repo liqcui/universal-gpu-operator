@@ -1,0 +1,132 @@
+package labeler
+
+import (
+	"testing"
+
+	"github.com/liqcui/universal-gpu-operator/pkg/resource"
+	"github.com/liqcui/universal-gpu-operator/pkg/vendors"
+)
+
+func card(vendorID vendors.ID, uuid string, numa int, health vendors.Health) vendors.Device {
+	return vendors.Device{Vendor: vendorID, UUID: uuid, NUMA: numa, Health: health, Model: "M890P", MemoryMiB: 65536}
+}
+
+// The label set is a contract with two readers: humans selecting nodes and the
+// controller's node summary. Both rely on the same keys existing everywhere, so a
+// node with no accelerator must still carry every key with a negative value.
+func TestComputeAlwaysReturnsTheSameKeySet(t *testing.T) {
+	keys := []string{
+		resource.LabelInstalled, resource.LabelReady, resource.LabelCount,
+		resource.LabelVendor, resource.LabelModel, resource.LabelProduct,
+		resource.LabelMemory, resource.LabelMixed, resource.LabelPartition,
+	}
+
+	empty := Compute(Input{})
+	for _, k := range keys {
+		if _, ok := empty[k]; !ok {
+			t.Errorf("empty node is missing label %q: a merge patch cannot clear a key by omission", k)
+		}
+	}
+	if empty[resource.LabelInstalled] != "false" || empty[resource.LabelReady] != "false" {
+		t.Errorf("want installed=false ready=false on a CPU node, got %q/%q",
+			empty[resource.LabelInstalled], empty[resource.LabelReady])
+	}
+	if empty[resource.LabelVendor] != noneValue || empty[resource.LabelMixed] != "false" || empty[resource.LabelCount] != "0" {
+		t.Errorf("want vendor=none mixed=false count=0, got %q/%q/%q",
+			empty[resource.LabelVendor], empty[resource.LabelMixed], empty[resource.LabelCount])
+	}
+}
+
+// A card whose driver is broken must be visible. Reporting installed=false hides
+// the one condition the operator exists to surface.
+func TestBrokenDriverIsInstalledButNotReady(t *testing.T) {
+	got := Compute(Input{
+		Detected:    []vendors.ID{vendors.THead},
+		VendorReady: map[vendors.ID]bool{vendors.THead: false},
+	})
+
+	if got[resource.LabelInstalled] != "true" {
+		t.Errorf("hardware is present; want installed=true, got %q", got[resource.LabelInstalled])
+	}
+	if got[resource.LabelReady] != "false" {
+		t.Errorf("driver is broken; want ready=false, got %q", got[resource.LabelReady])
+	}
+	if got[resource.LabelCount] != "0" {
+		t.Errorf("want count=0 (nothing allocatable), got %q", got[resource.LabelCount])
+	}
+	if got[resource.LabelVendor] != string(vendors.THead) {
+		t.Errorf("want vendor preserved from PCI detection, got %q", got[resource.LabelVendor])
+	}
+}
+
+func TestMixedNodeIsReportedAsMixed(t *testing.T) {
+	devices := []vendors.Device{
+		card(vendors.THead, "a", 0, vendors.HealthHealthy),
+		card(vendors.THead, "b", 0, vendors.HealthHealthy),
+		card(vendors.NVIDIA, "c", 1, vendors.HealthHealthy),
+	}
+	got := Compute(Input{
+		Devices:     devices,
+		Detected:    []vendors.ID{vendors.THead, vendors.NVIDIA},
+		VendorReady: map[vendors.ID]bool{vendors.THead: true, vendors.NVIDIA: true},
+	})
+
+	if got[resource.LabelMixed] != "true" {
+		t.Errorf("want mixed=true, got %q", got[resource.LabelMixed])
+	}
+	// Two T-Head cards vs one NVIDIA card: the dominant vendor is decided by count,
+	// not by alphabetical luck.
+	if got[resource.LabelVendor] != string(vendors.THead) {
+		t.Errorf("want dominant vendor theader, got %q", got[resource.LabelVendor])
+	}
+	if got[resource.LabelReady] != "true" || got[resource.LabelCount] != "3" {
+		t.Errorf("want ready=true count=3, got %q/%q", got[resource.LabelReady], got[resource.LabelCount])
+	}
+	if got[resource.LabelMemory] != "64GB" {
+		t.Errorf("want memory=64GB, got %q", got[resource.LabelMemory])
+	}
+}
+
+// One unhealthy vendor on a mixed node makes the whole node not-ready: a pod that
+// requested capacity from the broken vendor would never start.
+func TestOneUnreadyVendorBlocksReady(t *testing.T) {
+	got := Compute(Input{
+		Devices:     []vendors.Device{card(vendors.THead, "a", 0, vendors.HealthHealthy)},
+		Detected:    []vendors.ID{vendors.THead, vendors.AMD},
+		VendorReady: map[vendors.ID]bool{vendors.THead: true, vendors.AMD: false},
+	})
+	if got[resource.LabelReady] != "false" {
+		t.Errorf("want ready=false when one vendor is broken, got %q", got[resource.LabelReady])
+	}
+}
+
+// Unhealthy devices must not be counted: count is what the scheduler will enforce.
+func TestCountExcludesUnhealthyDevices(t *testing.T) {
+	got := Compute(Input{
+		Devices: []vendors.Device{
+			card(vendors.THead, "a", 0, vendors.HealthHealthy),
+			card(vendors.THead, "b", 0, vendors.HealthUnhealthy),
+			card(vendors.THead, "c", 0, vendors.HealthUnknown),
+		},
+		Detected:    []vendors.ID{vendors.THead},
+		VendorReady: map[vendors.ID]bool{vendors.THead: true},
+	})
+	if got[resource.LabelCount] != "1" {
+		t.Errorf("want count=1 (only the healthy card), got %q", got[resource.LabelCount])
+	}
+}
+
+// Removing a key must produce an explicit null in the patch, otherwise the old
+// value stays on the node and nothing ever clears it.
+func TestPatchBodyNullsDroppedKeys(t *testing.T) {
+	prev := map[string]string{resource.LabelVendor: "theader", "obsolete.example.com/x": "1"}
+	next := map[string]string{resource.LabelVendor: "theader"}
+
+	body := patchBody(prev, next)
+	if v, ok := body["obsolete.example.com/x"]; !ok || v != nil {
+		t.Fatalf("want an explicit null for the dropped key, got %#v", body)
+	}
+	if body[resource.LabelVendor] != "theader" {
+		t.Fatalf("want the surviving key preserved, got %#v", body)
+	}
+}

@@ -57,6 +57,11 @@ type VendorStatus struct {
 	Driver  DriverStatus   `json:"driver,omitempty"`
 	Runtime RuntimeStatus  `json:"runtime,omitempty"`
 	Devices []DeviceStatus `json:"devices,omitempty"`
+	// Capabilities is the adapter's static capability matrix. It is published
+	// per vendor (not only per device) so that "can this node partition?" is
+	// answerable for a vendor that enumerated zero devices, which is exactly the
+	// case an operator needs when a driver is missing.
+	Capabilities CapabilitiesStatus `json:"capabilities,omitempty"`
 }
 
 // AcceleratorNodeProfileSpec is intentionally almost empty: the profile is an
@@ -68,7 +73,7 @@ type AcceleratorNodeProfileSpec struct {
 
 // AcceleratorNodeProfileStatus is the observed hardware state.
 type AcceleratorNodeProfileStatus struct {
-	ObservedGeneration int64     `json:"observedGeneration,omitempty"`
+	ObservedGeneration int64       `json:"observedGeneration,omitempty"`
 	LastUpdated        metav1.Time `json:"lastUpdated,omitempty"`
 	// Vendors is ordered by vendor ID for stable output.
 	Vendors []VendorStatus `json:"vendors,omitempty"`

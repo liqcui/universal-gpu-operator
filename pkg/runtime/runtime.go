@@ -12,7 +12,7 @@ import (
 	"context"
 	"os"
 
-	"github.com/liqcui/universal-gpu-operator/pkg/vendor"
+	"github.com/liqcui/universal-gpu-operator/pkg/vendors"
 )
 
 // None is the provider for vendors that need no runtime hook (AMD, T-Head,
@@ -20,16 +20,16 @@ import (
 // are enough.
 type None struct{}
 
-// Required implements vendor.RuntimeProvider.
+// Required implements vendors.RuntimeProvider.
 func (None) Required() bool { return false }
 
-// Detect implements vendor.RuntimeProvider.
-func (None) Detect(context.Context, vendor.RuntimeInput) (vendor.RuntimeInfo, error) {
-	return vendor.RuntimeInfo{Name: "none", Required: false, Ready: true}, nil
+// Detect implements vendors.RuntimeProvider.
+func (None) Detect(context.Context, vendors.RuntimeInput) (vendors.RuntimeInfo, error) {
+	return vendors.RuntimeInfo{Name: "none", Required: false, Ready: true}, nil
 }
 
-// Ensure implements vendor.RuntimeProvider.
-func (None) Ensure(ctx context.Context, in vendor.RuntimeInput) (vendor.RuntimeInfo, error) {
+// Ensure implements vendors.RuntimeProvider.
+func (None) Ensure(ctx context.Context, in vendors.RuntimeInput) (vendors.RuntimeInfo, error) {
 	return None{}.Detect(ctx, in)
 }
 
@@ -46,12 +46,12 @@ type BinaryChecker struct {
 	Binaries []string
 }
 
-// Required implements vendor.RuntimeProvider.
+// Required implements vendors.RuntimeProvider.
 func (b BinaryChecker) Required() bool { return true }
 
-// Detect implements vendor.RuntimeProvider.
-func (b BinaryChecker) Detect(_ context.Context, _ vendor.RuntimeInput) (vendor.RuntimeInfo, error) {
-	info := vendor.RuntimeInfo{Name: b.Name, Required: true}
+// Detect implements vendors.RuntimeProvider.
+func (b BinaryChecker) Detect(_ context.Context, _ vendors.RuntimeInput) (vendors.RuntimeInfo, error) {
+	info := vendors.RuntimeInfo{Name: b.Name, Required: true}
 	for _, p := range b.Binaries {
 		if _, err := os.Stat(p); err == nil {
 			info.Ready = true
@@ -64,17 +64,17 @@ func (b BinaryChecker) Detect(_ context.Context, _ vendor.RuntimeInput) (vendor.
 	return info, nil
 }
 
-// Ensure implements vendor.RuntimeProvider.
+// Ensure implements vendors.RuntimeProvider.
 //
 // It does not modify host configuration. It returns the detected state with a
 // message describing the required change, so the operator can surface it as a
 // node condition instead of performing an unsafe edit.
-func (b BinaryChecker) Ensure(ctx context.Context, in vendor.RuntimeInput) (vendor.RuntimeInfo, error) {
+func (b BinaryChecker) Ensure(ctx context.Context, in vendors.RuntimeInput) (vendors.RuntimeInfo, error) {
 	info, err := b.Detect(ctx, in)
 	if err != nil || info.Ready {
 		return info, err
 	}
-	info.Message += " (runtime configuration is not modified automatically; install the vendor runtime or set spec.runtime.mode=ignored)"
+	info.Message += " (runtime configuration is never modified automatically; install the vendor runtime on the host, or set components.runtime.state=ignored to stop reporting it)"
 	return info, nil
 }
 

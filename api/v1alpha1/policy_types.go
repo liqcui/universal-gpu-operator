@@ -46,9 +46,6 @@ type ImageSpec struct {
 	// NodeLabeler runs on every node, including nodes without accelerators.
 	// +optional
 	NodeLabeler string `json:"nodeLabeler,omitempty"`
-	// NFD is the upstream Node Feature Discovery image.
-	// +optional
-	NFD string `json:"nfd,omitempty"`
 	// Validator is a small image able to list /dev.
 	// +optional
 	Validator string `json:"validator,omitempty"`
@@ -79,18 +76,13 @@ type DriverPolicy struct {
 	MinVersions map[string]string `json:"minVersions,omitempty"`
 }
 
-// RuntimePolicy is the cluster-wide default runtime behaviour.
-type RuntimePolicy struct {
-	// Mode is validate (default) or managed. Managed never restarts the
-	// container runtime; it only reports what must change.
-	// +kubebuilder:validation:Enum=validate;managed
-	// +optional
-	Mode string `json:"mode,omitempty"`
-}
-
 // SchedulingSpec controls the optional scheduler extender.
 type SchedulingSpec struct {
-	// Enabled turns on the extender HTTP server.
+	// Enabled turns on the extender's scoring bonuses. The HTTP server itself is
+	// started by the manager's --extender-addr flag, because wiring an extender
+	// into kube-scheduler is a cluster-wide config change that this operator must
+	// not perform implicitly. With enabled=false the handler still answers (so a
+	// mis-ordered rollout does not fail pods) but scores everything neutral.
 	// +optional
 	Enabled bool `json:"enabled,omitempty"`
 	// PreferSameVendor scores nodes that match the pod's existing vendor
@@ -101,9 +93,6 @@ type SchedulingSpec struct {
 	// NUMA node.
 	// +optional
 	PreferNUMA bool `json:"preferNUMA,omitempty"`
-	// ListenAddr is the extender bind address.
-	// +optional
-	ListenAddr string `json:"listenAddr,omitempty"`
 }
 
 // AcceleratorClusterPolicySpec is the desired state of the whole stack.
@@ -122,8 +111,6 @@ type AcceleratorClusterPolicySpec struct {
 	// +optional
 	Driver DriverPolicy `json:"driver,omitempty"`
 	// +optional
-	Runtime RuntimePolicy `json:"runtime,omitempty"`
-	// +optional
 	Scheduling SchedulingSpec `json:"scheduling,omitempty"`
 
 	// Components toggles the eight components by name:
@@ -139,23 +126,22 @@ type AcceleratorClusterPolicySpec struct {
 
 // VendorSpec is a per-vendor override. New vendors do not change the CRD schema;
 // they add keys here, which is why this is a map and not a struct.
+//
+// Deliberately absent: per-vendor image/version/args/env. One DaemonSet runs the
+// agent and it carries every compiled-in adapter, so "the image for vendor X" has
+// no meaning that could be honoured. Adapter-scoped tuning travels through
+// NodeContext.Facts (populated from the agent's own flags) — a real mechanism
+// instead of a field that is silently ignored.
 type VendorSpec struct {
 	// Enabled defaults to true.
 	// +optional
 	Enabled *bool `json:"enabled,omitempty"`
-	// DriverMode overrides the cluster driver mode for this vendor.
+	// DriverMode overrides the cluster driver mode for this vendor. managed is
+	// accepted and then explicitly refused by the agent (ADR-0005), so an operator
+	// who asked for managed installation gets a loud node-level reason.
 	// +kubebuilder:validation:Enum=validate;managed
 	// +optional
 	DriverMode string `json:"driverMode,omitempty"`
-	// Image overrides the agent image for nodes of this vendor.
-	// +optional
-	Image string `json:"image,omitempty"`
-	// +optional
-	Version string `json:"version,omitempty"`
-	// +optional
-	Args []string `json:"args,omitempty"`
-	// +optional
-	Env map[string]string `json:"env,omitempty"`
 }
 
 // ComponentStatus is one component's observed state.

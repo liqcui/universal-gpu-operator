@@ -28,6 +28,7 @@ import (
 
 	accelv1 "github.com/liqcui/universal-gpu-operator/api/v1alpha1"
 	"github.com/liqcui/universal-gpu-operator/pkg/resource"
+	"github.com/liqcui/universal-gpu-operator/pkg/vendors"
 )
 
 // markedRequest is the annotation the webhook adds when it changed something, so
@@ -163,6 +164,13 @@ func needsRewrite(pod *corev1.Pod, aliases map[string]string, unified string) bo
 			if _, ok := c.Resources.Limits[corev1.ResourceName(native)]; ok {
 				return true
 			}
+			// Requests are checked too. A pod that sets only `requests:
+			// nvidia.com/gpu` used to be left alone while rewriteContainer would
+			// have rewritten it — the pod then failed to schedule with an
+			// "unsupported resource" that the operator claimed it translated.
+			if _, ok := c.Resources.Requests[corev1.ResourceName(native)]; ok {
+				return true
+			}
 		}
 	}
 	return false
@@ -199,8 +207,12 @@ func requestsAccelerator(pod *corev1.Pod, unified string) bool {
 
 func defaultAliases() map[string]string {
 	out := map[string]string{}
-	for _, id := range []string{"nvidia", "amd", "ascend", "theader", "metax"} {
-		if native := resource.NativeResource(id); native != "" {
+	// Built from the registry, not from a list of vendor names: adding a vendor
+	// must not require editing the webhook. An adapter that publishes several
+	// ecosystem names (Intel: gpu.intel.com/i915 and .../xe) contributes all of
+	// them, which keeps pre-existing manifests schedulable.
+	for _, names := range vendors.NativeResources() {
+		for _, native := range names {
 			out[native] = resource.Unified
 		}
 	}

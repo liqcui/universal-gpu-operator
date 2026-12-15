@@ -1,4 +1,4 @@
-package vendor
+package vendors
 
 import (
 	"fmt"
@@ -43,6 +43,19 @@ func Get(id ID) (Vendor, bool) {
 	return v, ok
 }
 
+// CapabilitiesOf returns the capability matrix of a registered vendor.
+//
+// A zero matrix for an unknown ID is deliberate: callers publish this into a
+// status object, and a missing vendor there must not be able to panic a node
+// agent that is otherwise healthy.
+func CapabilitiesOf(id ID) (Capabilities, bool) {
+	v, ok := Get(id)
+	if !ok {
+		return Capabilities{}, false
+	}
+	return v.Capabilities(), true
+}
+
 // All returns every registered vendor, sorted by ID for deterministic output
 // (tests and status dumps compare these slices).
 func All() []Vendor {
@@ -62,6 +75,63 @@ func IDs() []ID {
 	out := make([]ID, 0, len(vs))
 	for _, v := range vs {
 		out = append(out, v.ID())
+	}
+	return out
+}
+
+// NativeResources returns each adapter's ecosystem resource names, keyed by
+// vendor ID.
+//
+// This is the single source of truth for the native-resource alias table. Core
+// code (internal/webhook, pkg/agent) must call it instead of naming vendors.
+func NativeResources() map[ID][]string {
+	out := map[ID][]string{}
+	for _, v := range All() {
+		p, ok := v.(NativeResourceProvider)
+		if !ok {
+			continue
+		}
+		names := p.NativeResources()
+		if len(names) == 0 {
+			continue
+		}
+		out[v.ID()] = append([]string(nil), names...)
+	}
+	return out
+}
+
+// NativeResourceOwners inverts NativeResources: resource name -> vendor ID.
+//
+// Used by the webhook to explain a rewrite ("this was nvidia.com/gpu") and by
+// status reporting; a missing entry is not an error, it means the name is not one
+// this operator publishes.
+func NativeResourceOwners() map[string]ID {
+	out := map[string]ID{}
+	for id, names := range NativeResources() {
+		for _, n := range names {
+			// First registration wins, deterministically, because All() is sorted.
+			if _, exists := out[n]; !exists {
+				out[n] = id
+			}
+		}
+	}
+	return out
+}
+
+// PCIMatches returns each adapter's PCI match, keyed by vendor ID. Adapters that
+// publish no IDs (unverified placeholders) are omitted.
+func PCIMatches() map[ID]PCIMatch {
+	out := map[ID]PCIMatch{}
+	for _, v := range All() {
+		d, ok := v.(MatchDescriber)
+		if !ok {
+			continue
+		}
+		m := d.PCIMatch()
+		if len(m.VendorIDs) == 0 {
+			continue
+		}
+		out[v.ID()] = m
 	}
 	return out
 }

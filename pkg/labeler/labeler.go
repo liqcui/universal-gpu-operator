@@ -3,6 +3,17 @@
 // One writer, one snapshot, all nodes. The labeler runs on nodes without any
 // accelerator too, so that accelerator.com/installed=false always exists; that
 // is what makes "select a usable accelerator node" a selector instead of a guess.
+//
+// Two invariants are load-bearing and were both violated by an earlier version:
+//
+//  1. Compute returns the *same key set* for every node, every cycle. A key that
+//     is omitted keeps its old value on the node (a JSON merge patch only touches
+//     the keys it names), so "no longer true" must be written as false/"", never
+//     as absence. Otherwise a node that loses its cards stays ready=true forever.
+//  2. "installed" means hardware is present, not "hardware works". A node whose
+//     driver failed to load must be visible as installed=true,ready=false,count=0;
+//     collapsing that into installed=false makes a broken node look like a CPU
+//     node and hides exactly the failure an operator exists to surface.
 package labeler
 
 import (
@@ -20,18 +31,25 @@ import (
 
 	"github.com/liqcui/universal-gpu-operator/pkg/discovery"
 	"github.com/liqcui/universal-gpu-operator/pkg/resource"
-	"github.com/liqcui/universal-gpu-operator/pkg/vendor"
+	"github.com/liqcui/universal-gpu-operator/pkg/vendors"
 )
 
 // Input is the merged view produced by the agent pipeline.
 type Input struct {
-	Devices  []vendor.Device
-	PCI      []discovery.PCIDevice
-	Vendors  []vendor.ID
+	// Devices are the devices of *ready* vendors: the only ones that count.
+	Devices []vendors.Device
+	PCI     []discovery.PCIDevice
+	// Detected lists vendors with accelerator PCI functions on this node,
+	// regardless of whether their driver works. This is what makes
+	// installed=true possible on a node with a broken driver.
+	Detected []vendors.ID
 	// VendorReady records per-vendor readiness so a partially broken node is not
 	// labelled ready.
-	VendorReady map[vendor.ID]bool
+	VendorReady map[vendors.ID]bool
 }
+
+// noneValue is the honest value for a label whose subject does not exist.
+const noneValue = "none"
 
 // Compute derives the label set.
 //
@@ -39,22 +57,22 @@ type Input struct {
 //
 //	installed  always written, false on nodes without accelerators
 //	count      allocatable devices across all vendors
-//	vendor     dominant vendor; mixed=true when more than one is present
+//	vendor     dominant vendor; none when no accelerator is present
 //	model      dominant model (best effort)
 //	memory     dominant per-card memory
 //	partition  none|mig|sliced, based on device capabilities
+//	mixed      "true"/"false", never absent
 func Compute(in Input) map[string]string {
 	out := map[string]string{}
 
-	alloc := vendor.Allocatable(in.Devices)
-	out[resource.LabelInstalled] = boolStr(len(alloc) > 0)
+	alloc := vendors.Allocatable(in.Devices)
+	present := uniqueIDs(in.Detected)
+
+	out[resource.LabelInstalled] = boolStr(len(present) > 0)
 	out[resource.LabelCount] = fmt.Sprintf("%d", len(alloc))
+	out[resource.LabelMixed] = boolStr(len(present) > 1)
 
-	if len(alloc) == 0 {
-		return out
-	}
-
-	perVendor := map[vendor.ID]int{}
+	perVendor := map[vendors.ID]int{}
 	perModel := map[string]int{}
 	perMemory := map[int]int{}
 	partition := "none"
@@ -74,33 +92,54 @@ func Compute(in Input) map[string]string {
 		}
 	}
 
-	out[resource.LabelVendor] = string(dominantVendor(perVendor))
-	if len(perVendor) > 1 {
-		out[resource.LabelMixed] = "true"
-	}
+	out[resource.LabelVendor] = vendorLabel(perVendor, present)
 	if m := dominantString(perModel); m != "" {
 		out[resource.LabelModel] = sanitize(m)
 		out[resource.LabelProduct] = sanitize(m)
+	} else {
+		out[resource.LabelModel] = ""
+		out[resource.LabelProduct] = ""
 	}
 	if m := dominantInt(perMemory); m > 0 {
 		out[resource.LabelMemory] = fmt.Sprintf("%dGB", m/1024)
+	} else {
+		out[resource.LabelMemory] = ""
 	}
 	out[resource.LabelPartition] = partition
 
-	// ready requires every detected vendor that has hardware to be healthy;
-	// otherwise the node would advertise capacity it cannot serve.
-	ready := true
-	for v, ok := range in.VendorReady {
-		if !ok && perVendor[v] > 0 {
-			ready = false
+	out[resource.LabelReady] = boolStr(ready(present, perVendor, in.VendorReady))
+	return out
+}
+
+// ready requires: at least one vendor present, every present vendor healthy, and
+// at least one allocatable card. "Present but zero allocatable" is not ready.
+func ready(present []vendors.ID, perVendor map[vendors.ID]int, vendorReady map[vendors.ID]bool) bool {
+	if len(present) == 0 {
+		return false
+	}
+	for _, id := range present {
+		if !vendorReady[id] {
+			return false
 		}
 	}
-	if len(perVendor) == 0 {
-		ready = false
-	}
-	out[resource.LabelReady] = boolStr(ready)
+	return len(perVendor) > 0
+}
 
-	return out
+// vendorLabel reports the dominant from-device vendor, falling back to the
+// dominant detected vendor on a node whose driver is broken, so that
+// "vendor=theader ready=false" is expressible.
+func vendorLabel(perVendor map[vendors.ID]int, present []vendors.ID) string {
+	if len(perVendor) > 0 {
+		return string(dominantVendor(perVendor))
+	}
+	if len(present) == 1 {
+		return string(present[0])
+	}
+	if len(present) > 1 {
+		// Mixed but nothing allocatable: no single winner is honest, so say so.
+		return noneValue
+	}
+	return noneValue
 }
 
 // Patcher applies labels with a JSON merge patch: per-key merge means it cannot
@@ -120,7 +159,7 @@ func (p *Patcher) Sync(ctx context.Context, in Input) error {
 	}
 
 	body, err := json.Marshal(map[string]interface{}{
-		"metadata": map[string]interface{}{"labels": next},
+		"metadata": map[string]interface{}{"labels": patchBody(p.last, next)},
 	})
 	if err != nil {
 		return err
@@ -131,6 +170,24 @@ func (p *Patcher) Sync(ctx context.Context, in Input) error {
 	p.last = next
 	p.lastAt = time.Now()
 	return nil
+}
+
+// patchBody builds the label map for a JSON merge patch.
+//
+// Keys this operator used to own but no longer sets are removed explicitly: a
+// merge patch cannot express "delete" by omission, so a dropped key would keep its
+// old value on the node forever.
+func patchBody(prev, next map[string]string) map[string]interface{} {
+	out := make(map[string]interface{}, len(next)+len(prev))
+	for k, v := range next {
+		out[k] = v
+	}
+	for k := range prev {
+		if _, ok := next[k]; !ok {
+			out[k] = nil
+		}
+	}
+	return out
 }
 
 // PatchCondition publishes the AcceleratorReady node condition.
@@ -153,30 +210,38 @@ func PatchCondition(ctx context.Context, client kubernetes.Interface, nodeName s
 		LastTransitionTime: now,
 	}
 	for i := range node.Status.Conditions {
-		if node.Status.Conditions[i].Type == cond.Type {
-			if node.Status.Conditions[i].Status == cond.Status {
-				cond.LastTransitionTime = node.Status.Conditions[i].LastTransitionTime
-			}
-			node.Status.Conditions[i] = cond
-			_, err := client.CoreV1().Nodes().UpdateStatus(ctx, node, metav1.UpdateOptions{})
-			return err
+		existing := node.Status.Conditions[i]
+		if existing.Type != cond.Type {
+			continue
 		}
+		if existing.Status == cond.Status && existing.Reason == cond.Reason && existing.Message == cond.Message {
+			// Nothing changed but the heartbeat. Rewriting the whole node status
+			// every cycle is the cheapest way to get 409 conflicts with kubelet,
+			// which owns this object.
+			return nil
+		}
+		if existing.Status == cond.Status {
+			cond.LastTransitionTime = existing.LastTransitionTime
+		}
+		node.Status.Conditions[i] = cond
+		_, err := client.CoreV1().Nodes().UpdateStatus(ctx, node, metav1.UpdateOptions{})
+		return err
 	}
 	node.Status.Conditions = append(node.Status.Conditions, cond)
 	_, err = client.CoreV1().Nodes().UpdateStatus(ctx, node, metav1.UpdateOptions{})
 	return err
 }
 
-func dominantVendor(m map[vendor.ID]int) vendor.ID {
-	best, bestN := vendor.ID(""), 0
+func dominantVendor(m map[vendors.ID]int) vendors.ID {
+	best, bestN := vendors.ID(""), 0
 	keys := make([]string, 0, len(m))
 	for k := range m {
 		keys = append(keys, string(k))
 	}
 	sort.Strings(keys) // deterministic tie-break
 	for _, k := range keys {
-		if m[vendor.ID(k)] > bestN {
-			best, bestN = vendor.ID(k), m[vendor.ID(k)]
+		if m[vendors.ID(k)] > bestN {
+			best, bestN = vendors.ID(k), m[vendors.ID(k)]
 		}
 	}
 	return best
@@ -210,6 +275,20 @@ func dominantInt(m map[int]int) int {
 		}
 	}
 	return best
+}
+
+func uniqueIDs(ids []vendors.ID) []vendors.ID {
+	seen := map[vendors.ID]bool{}
+	out := make([]vendors.ID, 0, len(ids))
+	for _, id := range ids {
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
 }
 
 // sanitize keeps a value legal as a Kubernetes label value.

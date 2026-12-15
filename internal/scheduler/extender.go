@@ -6,6 +6,13 @@
 // per scheduling cycle; for accelerator pods that is acceptable, and it can be
 // switched off entirely (spec.scheduling.enabled).
 //
+// The wire types come from k8s.io/kube-scheduler/extender/v1 rather than being
+// re-declared here. They were re-declared once, with the wrong shape
+// (`[]v1.Node` instead of `*v1.NodeList`), and the result was an extender that
+// answered every real scheduling call with HTTP 400 — a failure the scheduler
+// swallows by design, so it looks exactly like "the extender has no opinion".
+// Importing the real package makes that class of bug a compile error.
+//
 // The scoring function is pure and takes only node facts, so it is unit-testable
 // without a cluster.
 package scheduler
@@ -13,14 +20,17 @@ package scheduler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
+	extenderv1 "k8s.io/kube-scheduler/extender/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	accelv1 "github.com/liqcui/universal-gpu-operator/api/v1alpha1"
 	"github.com/liqcui/universal-gpu-operator/pkg/resource"
 	"github.com/liqcui/universal-gpu-operator/pkg/topology"
 )
@@ -39,6 +49,12 @@ type Options struct {
 type Extender struct {
 	Client client.Client
 	Opts   Options
+	// ReadPolicy makes the handler take the scoring switches from
+	// AcceleratorClusterPolicy.spec.scheduling on every request instead of from
+	// Opts. It exists because the extender server is started by a manager flag
+	// (an ops action that requires editing the kube-scheduler config) while the
+	// weights are policy fields: without this the two would disagree silently.
+	ReadPolicy bool
 }
 
 // New builds an extender.
@@ -61,71 +77,40 @@ func (e *Extender) ListenAndServe(addr string) error {
 	return srv.ListenAndServe()
 }
 
-// extenderArgs mirrors k8s.io/kube-scheduler/extender/v1.ExtenderArgs.
-//
-// Declared locally to avoid pulling the kube-scheduler module (a large dependency
-// for two structs). The JSON shape is the contract, and it is stable.
-type extenderArgs struct {
-	Pod       *corev1.Pod    `json:"pod,omitempty"`
-	NodeNames []string       `json:"nodeNames,omitempty"`
-	Nodes     []corev1.Node  `json:"nodes,omitempty"`
-}
-
-// hostPriority mirrors extender/v1.HostPriority.
-type hostPriority struct {
-	Host  string `json:"host"`
-	Score int64  `json:"score"`
-}
-
 func (e *Extender) handlePrioritize(w http.ResponseWriter, r *http.Request) {
-	var args extenderArgs
-	if err := json.NewDecoder(r.Body).Decode(&args); err != nil {
+	args, nodes, err := e.decode(r)
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	_ = args
 
-	nodes := args.Nodes
-	if len(nodes) == 0 {
-		var err error
-		nodes, err = e.nodesByName(r.Context(), args.NodeNames)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
+	out := make(extenderv1.HostPriorityList, 0, len(nodes))
+	opts := e.options(r.Context())
+	for i := range nodes {
+		n := &nodes[i]
+		out = append(out, extenderv1.HostPriority{Host: n.Name, Score: e.score(n, args.Pod, opts)})
 	}
 
-	out := make([]hostPriority, 0, len(nodes))
-	for _, n := range nodes {
-		out = append(out, hostPriority{Host: n.Name, Score: e.score(&n, args.Pod)})
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(out)
+	writeJSON(w, out)
 }
 
 func (e *Extender) handleFilter(w http.ResponseWriter, r *http.Request) {
-	var args extenderArgs
-	if err := json.NewDecoder(r.Body).Decode(&args); err != nil {
+	args, nodes, err := e.decode(r)
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
-	}
-
-	nodes := args.Nodes
-	if len(nodes) == 0 {
-		var err error
-		nodes, err = e.nodesByName(r.Context(), args.NodeNames)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
 	}
 
 	req := requestedCards(args.Pod)
 	kept := make([]corev1.Node, 0, len(nodes))
-	failed := map[string]string{}
+	failed := extenderv1.FailedNodesMap{}
 	for _, n := range nodes {
-		capacity := capacityOf(&n)
-		if capacity < req {
+		if req == 0 {
+			kept = append(kept, n)
+			continue
+		}
+		if capacityOf(&n) < req {
 			// The scheduler already filters on allocatable; this is a
 			// belt-and-braces check that also catches label drift.
 			failed[n.Name] = "insufficient accelerator capacity"
@@ -134,11 +119,70 @@ func (e *Extender) handleFilter(w http.ResponseWriter, r *http.Request) {
 		kept = append(kept, n)
 	}
 
+	// Answer in the same shape the scheduler asked in: a node-cache-capable
+	// scheduler sends and expects node names, and rejects a full NodeList.
+	res := extenderv1.ExtenderFilterResult{FailedNodes: failed}
+	if args.NodeNames != nil {
+		names := make([]string, 0, len(kept))
+		for _, n := range kept {
+			names = append(names, n.Name)
+		}
+		res.NodeNames = &names
+	} else {
+		res.Nodes = &corev1.NodeList{Items: kept}
+	}
+	writeJSON(w, res)
+}
+
+// decode turns an extender request into a node list, whichever shape it uses.
+func (e *Extender) decode(r *http.Request) (*extenderv1.ExtenderArgs, []corev1.Node, error) {
+	args := &extenderv1.ExtenderArgs{}
+	if err := json.NewDecoder(r.Body).Decode(args); err != nil {
+		return nil, nil, err
+	}
+
+	switch {
+	case args.Nodes != nil:
+		return args, args.Nodes.Items, nil
+	case args.NodeNames != nil:
+		nodes, err := e.nodesByName(r.Context(), *args.NodeNames)
+		if err != nil {
+			return nil, nil, err
+		}
+		return args, nodes, nil
+	default:
+		return args, nil, nil
+	}
+}
+
+func writeJSON(w http.ResponseWriter, v interface{}) {
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"nodes":       kept,
-		"failedNodes": failed,
-	})
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// options resolves the scoring switches for this request.
+//
+// Reading the policy per request is cheap: the manager client serves Get from the
+// informer cache. It is also the only way to keep the documented contract
+// ("spec.scheduling.preferNUMA") true when the server was started before the
+// policy existed.
+func (e *Extender) options(ctx context.Context) Options {
+	if !e.ReadPolicy || e.Client == nil {
+		return e.Opts
+	}
+	p := &accelv1.AcceleratorClusterPolicy{}
+	if err := e.Client.Get(ctx, client.ObjectKey{Name: "cluster"}, p); err != nil {
+		// No policy yet: neutral scoring. A missing policy must not turn into
+		// "score every node zero and call it a preference".
+		return Options{}
+	}
+	if !p.Spec.Scheduling.Enabled {
+		return Options{}
+	}
+	return Options{
+		PreferSameVendor: p.Spec.Scheduling.PreferSameVendor,
+		PreferNUMA:       p.Spec.Scheduling.PreferNUMA,
+	}
 }
 
 // score is the pure scoring function.
@@ -149,8 +193,8 @@ func (e *Extender) handleFilter(w http.ResponseWriter, r *http.Request) {
 //	+3   NUMA: requested cards fit in one group
 //	+2   vendor match
 //	+1   dedicated node (labelled accelerator.com/dedicated)
-func (e *Extender) score(n *corev1.Node, pod *corev1.Pod) int64 {
-	base := int64(capacityOf(n))
+func (e *Extender) score(n *corev1.Node, pod *corev1.Pod, opts Options) int64 {
+	base := capacityOf(n)
 	if base > 4 {
 		base = 4
 	}
@@ -158,13 +202,13 @@ func (e *Extender) score(n *corev1.Node, pod *corev1.Pod) int64 {
 	score := base
 	req := requestedCards(pod)
 
-	if e.Opts.PreferNUMA && req > 1 {
+	if opts.PreferNUMA && req > 1 {
 		if fitsNUMA(n, req) {
 			score += 3
 		}
 	}
 
-	if e.Opts.PreferSameVendor {
+	if opts.PreferSameVendor {
 		want := ""
 		if pod != nil {
 			want = pod.Annotations[resource.LabelVendor]
@@ -187,6 +231,10 @@ func (e *Extender) score(n *corev1.Node, pod *corev1.Pod) int64 {
 // ScoreNode is exported for tests and for anyone building a real scheduler plugin
 // later: the same logic, without the HTTP layer.
 func ScoreNode(labels, annotations map[string]string, capacity, request int64, podVendor string, opts Options) int64 {
+	return scorePure(labels, annotations, capacity, request, podVendor, opts)
+}
+
+func scorePure(labels, annotations map[string]string, capacity, request int64, podVendor string, opts Options) int64 {
 	n := &corev1.Node{}
 	n.Labels = labels
 	n.Annotations = annotations
@@ -242,17 +290,26 @@ func requestedCards(pod *corev1.Pod) int64 {
 	if pod == nil {
 		return 0
 	}
+	var total int64
 	for _, c := range pod.Spec.Containers {
 		if q, ok := c.Resources.Limits[corev1.ResourceName(resource.Unified)]; ok {
-			return q.Value()
+			total += q.Value()
 		}
 	}
-	return 0
+	return total
 }
 
 // nodesByName fetches nodes when the scheduler sends only names (the common case
 // for large clusters, where shipping full Node objects is wasteful).
+//
+// The manager's client reads from the informer cache, so this is a memory lookup
+// per node rather than an API call.
 func (e *Extender) nodesByName(ctx context.Context, names []string) ([]corev1.Node, error) {
+	if e.Client == nil {
+		// A nil client is a wiring bug, but it must surface as an error rather than
+		// a panic inside the kube-scheduler's RPC path.
+		return nil, fmt.Errorf("scheduler extender has no client; cannot resolve %d node name(s)", len(names))
+	}
 	out := make([]corev1.Node, 0, len(names))
 	for _, name := range names {
 		n := &corev1.Node{}

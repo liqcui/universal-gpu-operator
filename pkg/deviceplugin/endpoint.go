@@ -20,7 +20,7 @@ import (
 	"k8s.io/klog/v2"
 	pluginapi "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
 
-	"github.com/liqcui/universal-gpu-operator/pkg/vendor"
+	"github.com/liqcui/universal-gpu-operator/pkg/vendors"
 )
 
 // Endpoint hosts exactly one resource name on one socket.
@@ -31,7 +31,7 @@ type Endpoint struct {
 	allocateEnv  []string
 
 	mu       sync.RWMutex
-	devices  map[string]vendor.Device
+	devices  map[string]vendors.Device
 	order    []string
 	updateCh chan struct{}
 
@@ -47,7 +47,7 @@ func NewEndpoint(resourceName string, allocateEnv []string) *Endpoint {
 	return &Endpoint{
 		resourceName: resourceName,
 		allocateEnv:  allocateEnv,
-		devices:      map[string]vendor.Device{},
+		devices:      map[string]vendors.Device{},
 		updateCh:     make(chan struct{}, 1),
 		stopped:      make(chan struct{}),
 	}
@@ -94,8 +94,8 @@ func (e *Endpoint) Stop() {
 func (e *Endpoint) SocketPath() string { return e.socketPath }
 
 // Update replaces the advertised device set, notifying kubelet only on change.
-func (e *Endpoint) Update(devices []vendor.Device) {
-	next := make(map[string]vendor.Device, len(devices))
+func (e *Endpoint) Update(devices []vendors.Device) {
+	next := make(map[string]vendors.Device, len(devices))
 	order := make([]string, 0, len(devices))
 	for _, d := range devices {
 		if !d.Health.Allocatable() {
@@ -180,6 +180,12 @@ func (e *Endpoint) Allocate(ctx context.Context, req *pluginapi.AllocateRequest)
 		uuids := make([]string, 0, len(creq.DevicesIDs))
 		vendors := make([]string, 0, len(creq.DevicesIDs))
 		envs := map[string]string{}
+		// Two cards on one node share /dev/alixpu, /dev/nvidiactl, /dev/kfd, ...
+		// Emitting the same DeviceSpec twice makes kubelet process a duplicate
+		// device entry per card; deduplicating keeps the response minimal and
+		// makes it byte-stable across allocations of different card counts.
+		seenDev := map[string]bool{}
+		seenMount := map[string]bool{}
 
 		for _, id := range creq.DevicesIDs {
 			e.mu.RLock()
@@ -190,6 +196,10 @@ func (e *Endpoint) Allocate(ctx context.Context, req *pluginapi.AllocateRequest)
 			}
 
 			for _, p := range d.DevNodes {
+				if seenDev[p] {
+					continue
+				}
+				seenDev[p] = true
 				cresp.Devices = append(cresp.Devices, &pluginapi.DeviceSpec{
 					ContainerPath: p,
 					HostPath:      p,
@@ -197,6 +207,11 @@ func (e *Endpoint) Allocate(ctx context.Context, req *pluginapi.AllocateRequest)
 				})
 			}
 			for _, m := range d.Mounts {
+				key := m.HostPath + "->" + m.ContainerPath
+				if seenMount[key] {
+					continue
+				}
+				seenMount[key] = true
 				cresp.Mounts = append(cresp.Mounts, &pluginapi.Mount{
 					HostPath:      m.HostPath,
 					ContainerPath: m.ContainerPath,
@@ -235,7 +250,10 @@ func (e *Endpoint) Allocate(ctx context.Context, req *pluginapi.AllocateRequest)
 
 // GetDevicePluginOptions implements vendor-neutral options.
 func (e *Endpoint) GetDevicePluginOptions(context.Context, *pluginapi.Empty) (*pluginapi.DevicePluginOptions, error) {
-	return &pluginapi.DevicePluginOptions{}, nil
+	// GetPreferredAllocation is implemented below. Advertising it is not
+	// optional: kubelet only calls the RPC for plugins that set this flag, so
+	// without it the NUMA preference silently never runs.
+	return &pluginapi.DevicePluginOptions{GetPreferredAllocationAvailable: true}, nil
 }
 
 // GetPreferredAllocation prefers devices on one NUMA node, then the lowest

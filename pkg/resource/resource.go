@@ -1,11 +1,10 @@
-// Package resource is the single place where the operator's external names are
-// defined: the unified resource, the label keys, the topology annotation, and
-// the mapping from native vendor resource names to the unified one.
+// Package resource is the single place where the operator's own external names are
+// defined: the unified resource, the label family and the topology annotation.
 //
-// Everything else in the codebase imports these constants. That is enforced by
-// review, not by the compiler, but the rule is simple: `grep -r '"nvidia.com/gpu"'`
-// must only hit the vendor adapter and its tests. A second occurrence means the
-// naming contract has leaked.
+// What is deliberately NOT here: the vendor-native resource names
+// (nvidia.com/gpu, gpu.intel.com/xe, ...). Those belong to the adapters and are
+// reached through vendors.NativeResources(); a table in core code would mean every
+// new vendor edits the webhook, which is exactly the coupling this design forbids.
 package resource
 
 import "strings"
@@ -43,46 +42,6 @@ const (
 	// which the webhook uses to inject the matching toleration.
 	LabelDedicated = LabelPrefix + "dedicated"
 )
-
-// nativeResources maps vendor IDs to their ecosystem-native resource names.
-//
-// These are used in exactly two places: the optional native alias endpoint, and
-// the admission webhook's alias rewrite. Never schedule on them directly.
-var nativeResources = map[string]string{
-	"nvidia":  "nvidia.com/gpu",
-	"amd":     "amd.com/gpu",
-	"ascend":  "huawei.com/Ascend910",
-	"theader": "alibabacloud.com/ppu",
-	"metax":   "metax-tech.com/gpu",
-}
-
-// NativeResource returns the native resource name for a vendor, or "".
-func NativeResource(vendorID string) string { return nativeResources[vendorID] }
-
-// VendorForNativeResource is the inverse lookup used by the webhook.
-func VendorForNativeResource(name string) (string, bool) {
-	for v, r := range nativeResources {
-		if r == name {
-			return v, true
-		}
-	}
-	return "", false
-}
-
-// NativeResourceTable returns a copy of the alias table for status reporting.
-func NativeResourceTable() map[string]string {
-	out := make(map[string]string, len(nativeResources))
-	for k, v := range nativeResources {
-		out[k] = v
-	}
-	return out
-}
-
-// IsNativeResource reports whether name is one of the known vendor resources.
-func IsNativeResource(name string) bool {
-	_, ok := VendorForNativeResource(name)
-	return ok
-}
 
 // Label joins the operator prefix with a key, so callers never concatenate.
 func Label(key string) string { return LabelPrefix + key }

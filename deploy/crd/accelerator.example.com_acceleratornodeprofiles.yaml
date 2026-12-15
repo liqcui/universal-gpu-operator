@@ -130,6 +130,26 @@ spec:
                             type: boolean
                           message:
                             type: string
+                      # Adapter capability matrix. Published per vendor so that
+                      # "can this node partition?" is answerable even when the
+                      # vendor enumerated zero devices (e.g. driver not loaded).
+                      capabilities:
+                        type: object
+                        properties:
+                          needsRuntimeHook:
+                            type: boolean
+                          cdi:
+                            type: boolean
+                          mig:
+                            type: boolean
+                          slicing:
+                            type: boolean
+                          metrics:
+                            type: boolean
+                          topology:
+                            type: boolean
+                          sharedControl:
+                            type: boolean
                       devices:
                         type: array
                         description: >-

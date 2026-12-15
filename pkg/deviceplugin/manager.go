@@ -10,24 +10,32 @@ import (
 	"k8s.io/klog/v2"
 	pluginapi "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
 
-	"github.com/liqcui/universal-gpu-operator/pkg/vendor"
+	"github.com/liqcui/universal-gpu-operator/pkg/vendors"
 )
 
-// Manager owns one gRPC endpoint per advertised resource name, plus the kubelet
-// registration lifecycle for all of them.
+// registerInterval is how often registration is repeated even when nothing looks
+// like it changed.
 //
 // The kubelet-restart problem is the classic silent failure: kubelet drops its
 // plugin registry on restart while our process keeps running, so the node's
-// allocatable capacity goes to zero with no error anywhere. Re-registration is
-// driven by watching kubelet.sock.
+// allocatable capacity goes to zero with no error anywhere. Watching
+// kubelet.sock's mtime is not sufficient — a socket can be replaced with the same
+// size and mtime granularity, and a restart that happens between two samples is
+// invisible. Registration is idempotent and costs one gRPC call, so it is simply
+// refreshed on a timer.
+const registerInterval = 30 * time.Second
+
+// Manager owns one gRPC endpoint per advertised resource name, plus the kubelet
+// registration lifecycle for all of them.
 type Manager struct {
 	// DevicePluginDir is kubelet's --device-plugin-dir.
 	DevicePluginDir string
 	// AllocateEnv holds allocation-time env templates.
 	AllocateEnv []string
 
-	endpoints map[string]*Endpoint
+	endpoints  map[string]*Endpoint
 	kubeletSig string
+	lastReg    time.Time
 }
 
 // NewManager builds a manager.
@@ -47,8 +55,17 @@ func NewManager(devicePluginDir string, allocateEnv []string) *Manager {
 //
 // A resource that disappears from the map (e.g. native aliases turned off) has
 // its endpoint stopped, which makes kubelet remove the resource.
-func (m *Manager) Sync(ctx context.Context, byResource map[string][]vendor.Device) error {
-	// 1. Retire endpoints no longer desired.
+func (m *Manager) Sync(ctx context.Context, byResource map[string][]vendors.Device) error {
+	m.retire(byResource)
+	if err := m.ensure(ctx, byResource); err != nil {
+		return err
+	}
+	m.reregister(ctx)
+	return nil
+}
+
+// retire stops endpoints that are no longer desired.
+func (m *Manager) retire(byResource map[string][]vendors.Device) {
 	for name, ep := range m.endpoints {
 		if _, ok := byResource[name]; ok {
 			continue
@@ -57,10 +74,25 @@ func (m *Manager) Sync(ctx context.Context, byResource map[string][]vendor.Devic
 		delete(m.endpoints, name)
 		klog.Infof("retired device plugin endpoint %s", name)
 	}
+}
 
-	// 2. Create/update desired endpoints.
+// ensure creates or updates one endpoint per desired resource, and restarts any
+// endpoint whose socket vanished underneath us.
+func (m *Manager) ensure(ctx context.Context, byResource map[string][]vendors.Device) error {
 	for name, devices := range byResource {
 		ep, ok := m.endpoints[name]
+		if ok {
+			if _, err := os.Stat(ep.SocketPath()); err != nil {
+				// The socket file disappeared (kubelet cleans unknown sockets at
+				// start-up). The listener may still be alive on an unlinked inode,
+				// which is unreachable, so the endpoint is rebuilt rather than
+				// reused.
+				ep.Stop()
+				delete(m.endpoints, name)
+				ok = false
+				klog.Warningf("endpoint %s socket disappeared; rebuilding", name)
+			}
+		}
 		if !ok {
 			ep = NewEndpoint(name, m.AllocateEnv)
 			if err := ep.Start(filepath.Join(m.DevicePluginDir, SocketName(name))); err != nil {
@@ -70,40 +102,31 @@ func (m *Manager) Sync(ctx context.Context, byResource map[string][]vendor.Devic
 		}
 		ep.Update(devices)
 	}
+	return nil
+}
 
-	// 3. Registration, including recovery after a kubelet restart.
+// reregister re-registers everything when the kubelet socket moved or the
+// periodic interval elapsed. Errors are logged, not returned: a kubelet that is
+// down while the agent starts must not put the whole reconcile loop in a retry
+// storm that also skips label/metric publishing.
+func (m *Manager) reregister(ctx context.Context) {
 	sig := kubeletSignature(m.DevicePluginDir)
 	if sig != m.kubeletSig {
 		if m.kubeletSig != "" {
 			klog.Infof("kubelet socket changed, re-registering all endpoints")
 		}
 		m.kubeletSig = sig
-		for name, ep := range m.endpoints {
-			if err := m.register(ctx, name, ep); err != nil {
-				klog.Errorf("register %s: %v", name, err)
-			}
-		}
-		return nil
+		m.lastReg = time.Time{}
 	}
-
-	// A removed socket (kubelet cleaned it up) also requires a restart + register.
+	if time.Since(m.lastReg) < registerInterval {
+		return
+	}
+	m.lastReg = time.Now()
 	for name, ep := range m.endpoints {
-		if _, err := os.Stat(ep.SocketPath()); err == nil {
-			continue
-		}
-		ep.Stop()
-		fresh := NewEndpoint(name, m.AllocateEnv)
-		if err := fresh.Start(filepath.Join(m.DevicePluginDir, SocketName(name))); err != nil {
-			return err
-		}
-		m.endpoints[name] = fresh
-		klog.Warningf("endpoint %s socket disappeared; restarted and re-registering", name)
-		if err := m.register(ctx, name, fresh); err != nil {
-			klog.Errorf("re-register %s: %v", name, err)
+		if err := m.register(ctx, name, ep); err != nil {
+			klog.Errorf("register %s: %v", name, err)
 		}
 	}
-
-	return nil
 }
 
 func (m *Manager) register(ctx context.Context, name string, ep *Endpoint) error {

@@ -1,6 +1,6 @@
 # 0003 — 模块划分
 
-> 依赖方向：`cmd → internal → pkg → (stdlib)`；`pkg/vendor/vendors/*` 是叶子，不被任何人 import（除 `all`）；`internal/controller` 不得 import `pkg/vendor`。
+> 依赖方向：`cmd → internal → pkg → (stdlib)`；`pkg/vendors/*` 是叶子，不被任何人 import（除 `all`）；`internal/controller` 不得 import `pkg/vendors`。
 
 ## 1. 包清单与职责
 
@@ -12,9 +12,9 @@
 | `internal/controller` | 策略状态机、节点聚合 | 不碰设备；不 import vendor |
 | `internal/webhook` | 容忍度注入、厂商亲和、资源别名改写 | 不校验硬件 |
 | `internal/scheduler` | 拓扑/厂商打分（纯函数）+ HTTP extender 适配 | 不直接调用 kube-scheduler API |
-| `pkg/vendor` | **契约**：Vendor 接口、Device/Capability/Health 类型、注册表、设备 ID 编解码 | 不知道 Kubernetes |
-| `pkg/vendor/vendors/*` | 五家适配器 | 不 import client-go；不写日志到 stdout 以外 |
-| `pkg/vendor/all` | 空导入，聚合注册 | 无逻辑 |
+| `pkg/vendors` | **契约**：Vendor 接口、Device/Capability/Health 类型、注册表、设备 ID 编解码 | 不知道 Kubernetes |
+| `pkg/vendors/*` | 六家适配器（nvidia/amd/ascend/theader/metax/intel） | 不 import client-go；不写日志到 stdout 以外 |
+| `pkg/vendors/all` | 空导入，聚合注册 | 无逻辑 |
 | `pkg/discovery` | sysfs/procfs 原始事实 → `PCIDevice`、`DevNode`、模块版本 | 无厂商语义 |
 | `pkg/driver` | `Provider` 接口 + 通用校验器 + 状态机 | 不含厂商特定安装步骤（在适配器里） |
 | `pkg/runtime` | `Provider` 接口 + runtime handler 检测/追加 | 不重启 containerd（返回"需重启"给上层） |
@@ -25,6 +25,14 @@
 | `pkg/resource` | 资源名、标签前缀、别名规则、解析 | 唯一允许拼字符串的地方 |
 | `pkg/agent` | 节点流水线：discover→detect→ensure→publish | 不含任何厂商 if |
 | `internal/version` | 构建信息 | — |
+
+## 1.1 为什么契约包叫 `pkg/vendors` 而不是 `pkg/vendor`
+
+`vendor` 是 Go 工具链的保留目录名：任何 import 路径里出现 `vendor` 路径元素都会被拒绝
+（`use of vendored package not allowed`）。本仓库最初就叫 `pkg/vendor`，结果是**整个模块
+无法编译**，而当时没有工具链、没人发现。见 [ADR-0006](../decisions/0006-pkg-vendors-layout.md)。
+
+包名是 `vendors`，所以代码里写 `vendors.Device`、`vendors.ID`。
 
 ## 2. 依赖矩阵
 
@@ -49,7 +57,7 @@
 ## 3. 核心接口（签名即契约）
 
 ```go
-// pkg/vendor/vendor.go
+// pkg/vendors/vendor.go
 type Vendor interface {
     ID() ID
     DisplayName() string
@@ -64,21 +72,21 @@ type Vendor interface {
 
 // 可选能力，用类型断言探测，不放进主接口
 type PartitionProvider interface {
-    Profiles() []PartitionProfile
+    Profiles(ctx context.Context) ([]PartitionProfile, error)
     Apply(ctx context.Context, d Device, p PartitionProfile) ([]Device, error)
 }
 
 // 驱动：两段式，Install 可返回 ErrUnsupported
 type DriverProvider interface {
-    Validate(ctx context.Context, n NodeContext) (DriverInfo, error)
-    Install(ctx context.Context, n NodeContext, spec InstallSpec) error
+    Validate(ctx context.Context, in ValidateInput) (DriverInfo, error)
+    Install(ctx context.Context, in ValidateInput, spec InstallSpec) error
 }
 
 // 运行时：只检测与"幂等追加 handler"，不重启容器运行时
 type RuntimeProvider interface {
     Required() bool
-    Detect(ctx context.Context, n NodeContext) (RuntimeInfo, error)
-    Ensure(ctx context.Context, n NodeContext) (RuntimeInfo, error)
+    Detect(ctx context.Context, in RuntimeInput) (RuntimeInfo, error)
+    Ensure(ctx context.Context, in RuntimeInput) (RuntimeInfo, error)
 }
 ```
 
@@ -122,13 +130,13 @@ pkg/deviceplugin.Manager
   └─ endpoint("nvidia.com/gpu")        → 仅当 publishNativeResources=true
 ```
 
-`Manager.Update(merged)` 按 vendor 分组计算每个 resource 的 device 列表，然后只对**变化了的** endpoint 推送 `ListAndWatch`。这避免了统一资源每次全量刷新导致 kubelet 侧不必要的重新计算。
+`Manager.Sync(ctx, byResource)` 按 vendor 分组计算每个 resource 的 device 列表，然后只对**变化了的** endpoint 推送 `ListAndWatch`。这避免了统一资源每次全量刷新导致 kubelet 侧不必要的重新计算。
 
 ## 6. 规模预期
 
 | 包 | 行数 |
 |---|---|
-| pkg/vendor（含 5 适配器） | ~1400 |
+| pkg/vendors（含 5 适配器） | ~1400 |
 | pkg/discovery | ~450 |
 | pkg/deviceplugin | ~450 |
 | pkg/driver + runtime | ~350 |
@@ -141,6 +149,6 @@ pkg/deviceplugin.Manager
 
 上表是设计期的估算。仓库当前实测：**40 个 `.go` 文件、约 7400 行（含测试）**。差额主要来自三处，都是事后看合理的：
 
-1. 5 个适配器的 `Enumerate` 比估算长——每家都要处理「设备节点号 ≠ 索引」的兜底与 reason 记录，这一块无法靠共享代码压缩；
+1. 6 个适配器的 `Enumerate` 比估算长——每家都要处理「设备节点号 ≠ 索引」的兜底与 reason 记录，这一块无法靠共享代码压缩；
 2. `internal/controller/components.go` 的 8 个组件渲染与状态判定（~400 行）在估算时被低估；
 3. 测试（~1100 行）未计入原估算，因为设计期没把测试当交付物看，这是估算错误而不是代码膨胀。

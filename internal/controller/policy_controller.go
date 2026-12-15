@@ -8,6 +8,7 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -237,6 +238,16 @@ func (r *PolicyReconciler) resolve(p *v1alpha1.AcceleratorClusterPolicy) resolve
 		// in the logs instead of silently validating.
 		args = append(args, "--driver-mode=managed")
 	}
+	// minVersions and per-vendor driverMode are the two policy knobs that the node
+	// agent can only receive as flags, because it intentionally has no API access.
+	for _, pair := range sortedPairs(p.Spec.Driver.MinVersions) {
+		args = append(args, "--driver-min-version="+pair[0]+"="+pair[1])
+	}
+	for _, id := range sortedVendorIDs(p.Spec.Vendors) {
+		if mode := p.Spec.Vendors[id].DriverMode; mode != "" {
+			args = append(args, "--vendor-driver-mode="+id+"="+mode)
+		}
+	}
 
 	return resolved{
 		namespace:     ns,
@@ -245,8 +256,31 @@ func (r *PolicyReconciler) resolve(p *v1alpha1.AcceleratorClusterPolicy) resolve
 		agentImage:    imageOr(p.Spec.Images.Agent, r.AgentImage),
 		labelerImage:  imageOr(p.Spec.Images.NodeLabeler, r.LabelerImage),
 		validatorImg:  imageOr(p.Spec.Images.Validator, r.ValidatorImage),
+		policy:        p,
 		args:          args,
 	}
+}
+
+func sortedPairs(m map[string]string) [][2]string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([][2]string, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, [2]string{k, m[k]})
+	}
+	return out
+}
+
+func sortedVendorIDs(m map[string]v1alpha1.VendorSpec) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func disabledVendors(p *v1alpha1.AcceleratorClusterPolicy) []string {
@@ -319,6 +353,12 @@ func (r *PolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.AcceleratorClusterPolicy{}).
 		Owns(&appsv1.DaemonSet{}).
+		// Jobs and Services are owned too, otherwise drift on them is only picked
+		// up by the 30s requeue and a deleted metrics Service stays missing for up
+		// to half a minute while the policy still says Ready.
+		Owns(&batchv1.Job{}).
+		Owns(&corev1.Service{}).
+		Owns(&corev1.ConfigMap{}).
 		Named("acceleratorclusterpolicy").
 		Complete(r)
 }

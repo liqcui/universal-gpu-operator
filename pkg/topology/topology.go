@@ -19,7 +19,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/liqcui/universal-gpu-operator/pkg/resource"
-	"github.com/liqcui/universal-gpu-operator/pkg/vendor"
+	"github.com/liqcui/universal-gpu-operator/pkg/vendors"
 )
 
 // Report is the annotation payload, versioned for forward compatibility.
@@ -43,11 +43,11 @@ type Group struct {
 func Key() string { return resource.AnnotationTopology }
 
 // Build groups allocatable devices by NUMA node.
-func Build(devices []vendor.Device) Report {
+func Build(devices []vendors.Device) Report {
 	groups := map[int]*Group{}
 	unverified := false
 
-	for _, d := range vendor.Allocatable(devices) {
+	for _, d := range vendors.Allocatable(devices) {
 		if d.NUMA < 0 {
 			unverified = true
 			continue

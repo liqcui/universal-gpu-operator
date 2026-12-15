@@ -18,7 +18,7 @@ import (
 	"github.com/liqcui/universal-gpu-operator/pkg/discovery"
 	"github.com/liqcui/universal-gpu-operator/pkg/driver"
 	"github.com/liqcui/universal-gpu-operator/pkg/runtime"
-	"github.com/liqcui/universal-gpu-operator/pkg/vendor"
+	"github.com/liqcui/universal-gpu-operator/pkg/vendors"
 )
 
 const pciVendorID = "19e5"
@@ -27,28 +27,28 @@ const pciVendorID = "19e5"
 // missing one makes the device unusable in a container.
 var sharedNodes = []string{"davinci_manager", "devmm_svm", "hisi_hdc"}
 
-// Adapter implements vendor.Vendor.
+// Adapter implements vendors.Vendor.
 type Adapter struct{}
 
 // New returns the adapter.
 func New() *Adapter { return &Adapter{} }
 
-func init() { vendor.Register(New()) }
+func init() { vendors.Register(New()) }
 
-// ID implements vendor.Vendor.
-func (a *Adapter) ID() vendor.ID { return vendor.Ascend }
+// ID implements vendors.Vendor.
+func (a *Adapter) ID() vendors.ID { return vendors.Ascend }
 
-// DisplayName implements vendor.Vendor.
+// DisplayName implements vendors.Vendor.
 func (a *Adapter) DisplayName() string { return "Huawei Ascend NPU" }
 
-// Match implements vendor.Vendor.
+// Match implements vendors.Vendor.
 func (a *Adapter) Match(d discovery.PCIDevice) bool {
 	return d.VendorID == pciVendorID && discovery.MatchClassPrefix(d.Class, "03")
 }
 
-// Capabilities implements vendor.Vendor.
-func (a *Adapter) Capabilities() vendor.Capabilities {
-	return vendor.Capabilities{
+// Capabilities implements vendors.Vendor.
+func (a *Adapter) Capabilities() vendors.Capabilities {
+	return vendors.Capabilities{
 		NeedsRuntimeHook: true,
 		CDI:              false,
 		MIG:              false,
@@ -59,24 +59,24 @@ func (a *Adapter) Capabilities() vendor.Capabilities {
 	}
 }
 
-// Driver implements vendor.Vendor.
-func (a *Adapter) Driver() vendor.DriverProvider {
+// Driver implements vendors.Vendor.
+func (a *Adapter) Driver() vendors.DriverProvider {
 	return driver.Inspector{
 		Modules:       []string{"drv_davinci", "drv_pcie_host"},
 		VersionModule: "drv_davinci",
 	}
 }
 
-// Runtime implements vendor.Vendor.
-func (a *Adapter) Runtime() vendor.RuntimeProvider {
+// Runtime implements vendors.Vendor.
+func (a *Adapter) Runtime() vendors.RuntimeProvider {
 	return runtime.BinaryChecker{
 		Name:     "ascend-docker-runtime",
 		Binaries: []string{"/usr/local/Ascend/driver/tools/ascend-docker-runtime", "/usr/bin/ascend-docker-runtime"},
 	}
 }
 
-// Enumerate implements vendor.Vendor.
-func (a *Adapter) Enumerate(ctx context.Context, in vendor.EnumerateInput) ([]vendor.Device, error) {
+// Enumerate implements vendors.Vendor.
+func (a *Adapter) Enumerate(ctx context.Context, in vendors.EnumerateInput) ([]vendors.Device, error) {
 	matched := make([]discovery.PCIDevice, 0, 8)
 	for _, p := range in.Discovery.PCI {
 		if a.Match(p) {
@@ -91,7 +91,7 @@ func (a *Adapter) Enumerate(ctx context.Context, in vendor.EnumerateInput) ([]ve
 		if len(matched) == 0 {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("%w: PCI devices present but no /dev/davinci* nodes", vendor.ErrNotReady)
+		return nil, fmt.Errorf("%w: PCI devices present but no /dev/davinci* nodes", vendors.ErrNotReady)
 	}
 
 	shared := make([]string, 0, len(sharedNodes))
@@ -105,18 +105,18 @@ func (a *Adapter) Enumerate(ctx context.Context, in vendor.EnumerateInput) ([]ve
 		}
 	}
 	if len(missing) > 0 {
-		return nil, fmt.Errorf("%w: missing shared NPU nodes: %s", vendor.ErrNotReady, strings.Join(missing, ","))
+		return nil, fmt.Errorf("%w: missing shared NPU nodes: %s", vendors.ErrNotReady, strings.Join(missing, ","))
 	}
 
-	devices := make([]vendor.Device, 0, len(indices))
+	devices := make([]vendors.Device, 0, len(indices))
 	for pos, idx := range indices {
-		d := vendor.Device{
-			Vendor: vendor.Ascend,
+		d := vendors.Device{
+			Vendor: vendors.Ascend,
 			UUID:   fmt.Sprintf("npu-%d", idx),
 			Index:  pos,
 			Model:  "Ascend",
 			NUMA:   -1,
-			Health: vendor.HealthHealthy,
+			Health: vendors.HealthHealthy,
 			// Per-card node first, then the shared ones.
 			DevNodes: append([]string{filepath.Join(in.DevRoot, fmt.Sprintf("davinci%d", idx))}, shared...),
 		}
@@ -130,14 +130,22 @@ func (a *Adapter) Enumerate(ctx context.Context, in vendor.EnumerateInput) ([]ve
 	return devices, nil
 }
 
-// Labels implements vendor.Vendor.
-func (a *Adapter) Labels(devices []vendor.Device) map[string]string {
+// Labels implements vendors.Vendor.
+func (a *Adapter) Labels(devices []vendors.Device) map[string]string {
 	return map[string]string{"huawei.com/Ascend": "true"}
 }
 
-// Collect implements vendor.Vendor.
-func (a *Adapter) Collect(context.Context, []vendor.Device) ([]vendor.Metric, error) {
-	return nil, vendor.ErrUnsupported
+// NativeResources implements vendors.NativeResourceProvider.
+func (a *Adapter) NativeResources() []string { return []string{"huawei.com/Ascend910"} }
+
+// PCIMatch implements vendors.MatchDescriber.
+func (a *Adapter) PCIMatch() vendors.PCIMatch {
+	return vendors.PCIMatch{VendorIDs: []string{pciVendorID}, Classes: discovery.DisplayClasses}
+}
+
+// Collect implements vendors.Vendor.
+func (a *Adapter) Collect(context.Context, []vendors.Device) ([]vendors.Metric, error) {
+	return nil, vendors.ErrUnsupported
 }
 
 // davinciIndices returns the sorted numeric suffix list of /dev/davinciN.

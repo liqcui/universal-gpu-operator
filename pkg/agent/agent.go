@@ -8,22 +8,26 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
 
 	"github.com/liqcui/universal-gpu-operator/pkg/deviceplugin"
 	"github.com/liqcui/universal-gpu-operator/pkg/discovery"
+	"github.com/liqcui/universal-gpu-operator/pkg/driver"
 	"github.com/liqcui/universal-gpu-operator/pkg/labeler"
 	"github.com/liqcui/universal-gpu-operator/pkg/metrics"
 	"github.com/liqcui/universal-gpu-operator/pkg/resource"
 	"github.com/liqcui/universal-gpu-operator/pkg/topology"
-	"github.com/liqcui/universal-gpu-operator/pkg/vendor"
+	"github.com/liqcui/universal-gpu-operator/pkg/vendors"
 )
 
 // Config is the resolved runtime configuration.
@@ -43,6 +47,12 @@ type Config struct {
 	// policy spec.vendors[*].enabled=false and passed as a flag so the agent
 	// needs no API access.
 	DisabledVendors []string
+	// MinDriverVersions is spec.driver.minVersions, flattened into
+	// "--driver-min-version <vendor>=<version>" flags for the same reason.
+	MinDriverVersions map[string]string
+	// VendorDriverModes is spec.vendors[*].driverMode, flattened into
+	// "--vendor-driver-mode <vendor>=<mode>". Same reason again: no API access.
+	VendorDriverModes map[string]string
 	// DriverMode is "validate" (default) or "managed". managed is accepted by the
 	// flag parser only to produce a clear refusal (ADR-0005).
 	DriverMode      string
@@ -71,12 +81,12 @@ func DefaultConfig() Config {
 
 // VendorState is one vendor's outcome for this cycle.
 type VendorState struct {
-	ID      vendor.ID
+	ID      vendors.ID
 	Ready   bool
 	Reason  string
-	Driver  vendor.DriverInfo
-	Runtime vendor.RuntimeInfo
-	Devices []vendor.Device
+	Driver  vendors.DriverInfo
+	Runtime vendors.RuntimeInfo
+	Devices []vendors.Device
 }
 
 // Agent runs the pipeline.
@@ -91,6 +101,9 @@ type Agent struct {
 	// Without it the annotation would be patched every cycle just because
 	// GeneratedAt moved (see topology.Fingerprint).
 	lastTopology string
+
+	// dyn is the lazily built dynamic client used for the profile CRD.
+	dyn dynamic.Interface
 }
 
 // New builds an agent. Cluster access is optional so that the device plugin can
@@ -101,6 +114,13 @@ func New(cfg Config, k8s kubernetes.Interface) *Agent {
 	}
 	if cfg.UnifiedResource == "" {
 		cfg.UnifiedResource = resource.Unified
+	}
+	// Resolve the node name here, not in Run: the labeler and the profile writer
+	// capture it at construction, so filling it in later leaves them with "" and
+	// every patch fails with a confusing 404. The DaemonSet always sets NODE_NAME,
+	// but an agent started by hand must work too.
+	if cfg.NodeName == "" {
+		cfg.NodeName, _ = os.Hostname()
 	}
 	a := &Agent{cfg: cfg, k8s: k8s, exp: metrics.New()}
 	if cfg.RunDevicePlugin {
@@ -114,9 +134,6 @@ func New(cfg Config, k8s kubernetes.Interface) *Agent {
 
 // Run blocks until ctx is cancelled.
 func (a *Agent) Run(ctx context.Context) error {
-	if a.cfg.NodeName == "" {
-		a.cfg.NodeName, _ = os.Hostname()
-	}
 	if a.cfg.MetricsAddr != "" {
 		go a.serveMetrics(ctx)
 	}
@@ -155,7 +172,13 @@ func (a *Agent) cycle(ctx context.Context) error {
 
 	if a.dp != nil {
 		if err := a.dp.Sync(ctx, byResource); err != nil {
-			return err
+			// Do NOT return: the device plugin is one publisher among five. A
+			// failed socket bind (read-only mount, kubelet dir not shared, a
+			// leftover socket owned by another user) used to skip labels, metrics,
+			// topology and the profile as well — so the node looked completely
+			// dead when only allocation was broken, and the metrics one would
+			// actually debug it with were missing too.
+			klog.Errorf("device plugin sync: %v", err)
 		}
 	}
 
@@ -165,7 +188,7 @@ func (a *Agent) cycle(ctx context.Context) error {
 
 // evaluate runs each detected vendor through driver → runtime → enumerate.
 func (a *Agent) evaluate(ctx context.Context, snap *discovery.Snapshot) []VendorState {
-	detected := vendor.Detect(snap)
+	detected := vendors.Detect(snap)
 	states := make([]VendorState, 0, len(detected))
 
 	for _, v := range detected {
@@ -177,16 +200,21 @@ func (a *Agent) evaluate(ctx context.Context, snap *discovery.Snapshot) []Vendor
 
 		// Managed driver installation is not implemented for any vendor. Refuse
 		// loudly instead of silently falling back to validation, so that nobody
-		// believes the driver is being provisioned by the operator.
-		if a.cfg.DriverMode == "managed" {
+		// believes the driver is being provisioned by the operator. A per-vendor
+		// override wins over the cluster default.
+		mode := a.cfg.DriverMode
+		if perVendor, ok := a.cfg.VendorDriverModes[string(v.ID())]; ok && perVendor != "" {
+			mode = perVendor
+		}
+		if mode == "managed" {
 			st.Ready = false
 			st.Reason = "DriverInstallNotImplemented: this build validates the host driver only"
 			states = append(states, st)
 			continue
 		}
 
-		in := vendor.EnumerateInput{
-			Node:      vendor.NodeContext{NodeName: a.cfg.NodeName},
+		in := vendors.EnumerateInput{
+			Node:      vendors.NodeContext{NodeName: a.cfg.NodeName},
 			Discovery: snap,
 			DevRoot:   a.cfg.DevRoot,
 			SysRoot:   a.cfg.SysRoot,
@@ -194,7 +222,14 @@ func (a *Agent) evaluate(ctx context.Context, snap *discovery.Snapshot) []Vendor
 			SMIPath:   a.cfg.SDKPath,
 		}
 
-		drv, err := v.Driver().Validate(ctx, vendor.ValidateInput{
+		driverProvider := v.Driver()
+		if min := a.cfg.MinDriverVersions[string(v.ID())]; min != "" {
+			// The requirement comes from the policy, the inspection from the
+			// adapter; wrapping keeps both owners honest.
+			driverProvider = driver.MinVersion{Inner: driverProvider, Min: min}
+		}
+
+		drv, err := driverProvider.Validate(ctx, vendors.ValidateInput{
 			Node:      in.Node,
 			Discovery: snap,
 			SysRoot:   a.cfg.SysRoot,
@@ -213,7 +248,7 @@ func (a *Agent) evaluate(ctx context.Context, snap *discovery.Snapshot) []Vendor
 		}
 
 		if v.Runtime().Required() {
-			rtm, err := v.Runtime().Ensure(ctx, vendor.RuntimeInput{
+			rtm, err := v.Runtime().Ensure(ctx, vendors.RuntimeInput{
 				Node:      in.Node,
 				Discovery: snap,
 				SysRoot:   a.cfg.SysRoot,
@@ -251,9 +286,9 @@ func (a *Agent) evaluate(ctx context.Context, snap *discovery.Snapshot) []Vendor
 // On a mixed node the unified resource counts every card; the vendor prefix in
 // each device ID is what lets Allocate route correctly. Native aliases, when
 // enabled, carry only their own vendor's devices.
-func (a *Agent) merge(states []VendorState) ([]vendor.Device, map[string][]vendor.Device) {
-	all := make([]vendor.Device, 0, 16)
-	byResource := map[string][]vendor.Device{}
+func (a *Agent) merge(states []VendorState) ([]vendors.Device, map[string][]vendors.Device) {
+	all := make([]vendors.Device, 0, 16)
+	byResource := map[string][]vendors.Device{}
 
 	for _, st := range states {
 		if !st.Ready {
@@ -263,7 +298,10 @@ func (a *Agent) merge(states []VendorState) ([]vendor.Device, map[string][]vendo
 		byResource[a.cfg.UnifiedResource] = append(byResource[a.cfg.UnifiedResource], st.Devices...)
 
 		if a.cfg.PublishNative {
-			if native := resource.NativeResource(string(st.ID)); native != "" {
+			// Names come from the registry, not from a table in core code: an
+			// adapter may publish several ecosystem names (Intel ships both
+			// gpu.intel.com/i915 and .../xe).
+			for _, native := range vendors.NativeResources()[st.ID] {
 				byResource[native] = append(byResource[native], st.Devices...)
 			}
 		}
@@ -278,11 +316,13 @@ func (a *Agent) merge(states []VendorState) ([]vendor.Device, map[string][]vendo
 }
 
 // publish fans the snapshot out to labels, metrics, topology and the profile.
-func (a *Agent) publish(ctx context.Context, snap *discovery.Snapshot, states []VendorState, devices []vendor.Device) {
-	vendorReady := map[vendor.ID]bool{}
-	vendorErr := map[vendor.ID]string{}
+func (a *Agent) publish(ctx context.Context, snap *discovery.Snapshot, states []VendorState, devices []vendors.Device) {
+	vendorReady := map[vendors.ID]bool{}
+	vendorErr := map[vendors.ID]string{}
+	detected := make([]vendors.ID, 0, len(states))
 	for _, st := range states {
 		vendorReady[st.ID] = st.Ready
+		detected = append(detected, st.ID)
 		if !st.Ready {
 			vendorErr[st.ID] = st.Reason
 		}
@@ -291,6 +331,7 @@ func (a *Agent) publish(ctx context.Context, snap *discovery.Snapshot, states []
 	in := labeler.Input{
 		Devices:     devices,
 		PCI:         snap.PCI,
+		Detected:    detected,
 		VendorReady: vendorReady,
 	}
 
@@ -307,6 +348,7 @@ func (a *Agent) publish(ctx context.Context, snap *discovery.Snapshot, states []
 	a.exp.Set(metrics.Snapshot{
 		Devices:     devices,
 		Metrics:     collected,
+		VendorReady: vendorReady,
 		VendorError: vendorErr,
 	})
 
@@ -323,7 +365,7 @@ func (a *Agent) publish(ctx context.Context, snap *discovery.Snapshot, states []
 	}
 
 	if a.k8s != nil && a.cfg.WriteProfile {
-		if err := writeProfile(ctx, a.k8s, a.cfg.NodeName, snap, states, devices); err != nil {
+		if err := a.writeProfile(ctx, snap, states); err != nil {
 			// Profile is not on the data path: a failure here must not stop
 			// allocation. Log once per cycle at reduced verbosity.
 			klog.V(2).Infof("profile write: %v", err)
@@ -333,7 +375,7 @@ func (a *Agent) publish(ctx context.Context, snap *discovery.Snapshot, states []
 	a.patchCondition(ctx, states, devices)
 }
 
-func (a *Agent) patchCondition(ctx context.Context, states []VendorState, devices []vendor.Device) {
+func (a *Agent) patchCondition(ctx context.Context, states []VendorState, devices []vendors.Device) {
 	if a.k8s == nil {
 		return
 	}
@@ -343,30 +385,25 @@ func (a *Agent) patchCondition(ctx context.Context, states []VendorState, device
 	message := ""
 
 	switch {
-	case len(states) == 0 && len(devices) == 0:
+	case len(states) == 0:
 		// Not a failure: compute nodes legitimately have no accelerator.
 		status, reason, message = corev1.ConditionUnknown, "NoAcceleratorHardware", "no accelerator PCI functions on this node"
-	case len(vendor.Allocatable(devices)) > 0:
-		allReady := true
+	case !allVendorsReady(states):
 		for _, st := range states {
 			if !st.Ready {
-				allReady = false
-				reason = st.Reason
-				message = "vendor " + string(st.ID) + " is not ready"
+				reason = firstReasonToken(st.Reason)
+				message = "vendor " + string(st.ID) + " is not ready: " + st.Reason
 				break
 			}
 		}
-		if allReady {
-			status, reason, message = corev1.ConditionTrue, "Ready", ""
-		}
+	case len(vendors.Allocatable(devices)) == 0 && len(devices) > 0:
+		// Hardware enumerated but nothing may be handed out. Reporting
+		// "DriverNotReady" here (the old behaviour) sends the reader to the wrong
+		// subsystem: the driver is fine, the cards are not.
+		status, reason, message = corev1.ConditionFalse, "NoAllocatableDevice",
+			fmt.Sprintf("%d device(s) enumerated but none healthy enough to advertise", len(devices))
 	default:
-		for _, st := range states {
-			if !st.Ready {
-				reason = st.Reason
-				message = "no allocatable devices"
-				break
-			}
-		}
+		status, reason, message = corev1.ConditionTrue, "Ready", ""
 	}
 
 	if err := labeler.PatchCondition(ctx, a.k8s, a.cfg.NodeName, status, reason, message); err != nil {
@@ -374,13 +411,35 @@ func (a *Agent) patchCondition(ctx context.Context, states []VendorState, device
 	}
 }
 
-func collectMetrics(ctx context.Context, states []VendorState) ([]vendor.Metric, error) {
-	var out []vendor.Metric
+func allVendorsReady(states []VendorState) bool {
+	for _, st := range states {
+		if !st.Ready {
+			return false
+		}
+	}
+	return true
+}
+
+// firstReasonToken turns "DriverNotReady: missing kernel modules: alixpu" into
+// "DriverNotReady": a node condition reason is a short CamelCase token, and the
+// detail belongs in the message.
+func firstReasonToken(reason string) string {
+	if i := strings.Index(reason, ":"); i > 0 {
+		return strings.TrimSpace(reason[:i])
+	}
+	if reason == "" {
+		return "NotReady"
+	}
+	return reason
+}
+
+func collectMetrics(ctx context.Context, states []VendorState) ([]vendors.Metric, error) {
+	var out []vendors.Metric
 	for _, st := range states {
 		if !st.Ready {
 			continue
 		}
-		v, ok := vendor.Get(st.ID)
+		v, ok := vendors.Get(st.ID)
 		if !ok {
 			continue
 		}

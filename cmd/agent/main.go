@@ -21,7 +21,8 @@ import (
 
 	"github.com/liqcui/universal-gpu-operator/internal/version"
 	"github.com/liqcui/universal-gpu-operator/pkg/agent"
-	_ "github.com/liqcui/universal-gpu-operator/pkg/vendor/all" // register all adapters
+	"github.com/liqcui/universal-gpu-operator/pkg/driver"
+	_ "github.com/liqcui/universal-gpu-operator/pkg/vendors/all" // register all adapters
 )
 
 type stringSliceFlag []string
@@ -54,10 +55,23 @@ func main() {
 	flag.Var(&disabled, "disabled-vendors", "comma-separated vendor IDs to ignore; repeatable")
 	allocateEnv := stringSliceFlag{}
 	flag.Var(&allocateEnv, "allocate-env", "Allocate-time env template with {INDICES}/{UUIDS}/{VENDORS}; repeatable")
+	minVersions := stringSliceFlag{}
+	flag.Var(&minVersions, "driver-min-version", "minimum driver version as <vendor>=<version>; repeatable")
+	vendorModes := stringSliceFlag{}
+	flag.Var(&vendorModes, "vendor-driver-mode", "per-vendor driver mode as <vendor>=validate|managed; repeatable")
 
 	showVersion := flag.Bool("version", false, "print version and exit")
 	klog.InitFlags(nil)
 	flag.Parse()
+
+	// A stray positional argument means the caller's quoting broke, and the value
+	// it intended to pass is now silently missing (e.g. a --kubelet-device-plugin-path
+	// containing a space, split by a shell). Refusing to start beats starting with
+	// half the configuration.
+	if flag.NArg() > 0 {
+		klog.Errorf("unexpected positional arguments %q (missing quotes around a flag value?)", flag.Args())
+		os.Exit(2)
+	}
 
 	if *showVersion {
 		klog.Infof("%s", version.String())
@@ -84,6 +98,32 @@ func main() {
 			if id = strings.TrimSpace(id); id != "" {
 				cfg.DisabledVendors = append(cfg.DisabledVendors, id)
 			}
+		}
+	}
+	cfg.MinDriverVersions = map[string]string{}
+	for _, part := range minVersions {
+		for _, item := range strings.Split(part, ",") {
+			id, ver, ok := driver.ParseRequirement(item)
+			if !ok {
+				klog.Errorf("ignoring malformed --driver-min-version %q (want <vendor>=<version>)", item)
+				continue
+			}
+			cfg.MinDriverVersions[id] = ver
+		}
+	}
+	cfg.VendorDriverModes = map[string]string{}
+	for _, part := range vendorModes {
+		for _, item := range strings.Split(part, ",") {
+			id, mode, ok := driver.ParseRequirement(item)
+			if !ok {
+				klog.Errorf("ignoring malformed --vendor-driver-mode %q (want <vendor>=<mode>)", item)
+				continue
+			}
+			if mode != "validate" && mode != "managed" {
+				klog.Errorf("ignoring --vendor-driver-mode %q (mode must be validate|managed)", item)
+				continue
+			}
+			cfg.VendorDriverModes[id] = mode
 		}
 	}
 	if cfg.NodeName == "" {

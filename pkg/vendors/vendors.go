@@ -7,7 +7,7 @@
 //   - capability differences are expressed as data (Capabilities) or as optional
 //     interfaces (PartitionProvider), never as vendor switches in core code.
 //   - "unsupported" is an explicit error, not a silent degradation.
-package vendor
+package vendors
 
 import (
 	"context"
@@ -23,11 +23,12 @@ type ID string
 
 // Known vendor IDs.
 const (
-	NVIDIA  ID = "nvidia"
-	AMD     ID = "amd"
-	THead   ID = "theader"
-	MetaX   ID = "metax"
-	Ascend  ID = "ascend"
+	NVIDIA ID = "nvidia"
+	AMD    ID = "amd"
+	THead  ID = "theader"
+	MetaX  ID = "metax"
+	Ascend ID = "ascend"
+	Intel  ID = "intel"
 )
 
 var (
@@ -52,6 +53,44 @@ const (
 
 // Allocatable reports whether the device may be reported to kubelet.
 func (h Health) Allocatable() bool { return h == HealthHealthy || h == HealthDegraded }
+
+// NativeResourceProvider is implemented by adapters whose ecosystem already ships
+// device-plugin resource names (nvidia.com/gpu, gpu.intel.com/xe, ...).
+//
+// Why this lives in the contract and not in a core table: the admission webhook
+// and the alias endpoints need those names, and hardcoding them in core code means
+// every new vendor edits the webhook — the exact coupling this design forbids.
+// Adapters declare their own names; core code asks the registry.
+//
+// It is an optional interface so that an adapter can be added before its
+// ecosystem name is known, without inventing one.
+type NativeResourceProvider interface {
+	NativeResources() []string
+}
+
+// PCIMatch is an adapter's PCI match expressed as data.
+//
+// Values are lowercase hex without "0x", matching discovery.PCIDevice after
+// normalization. Classes are full 6-digit codes ("030000"), because NFD's
+// pci.device class attribute uses that form.
+type PCIMatch struct {
+	// VendorIDs are accepted PCI vendor IDs.
+	VendorIDs []string `json:"vendorIDs"`
+	// Classes limits the match to these PCI classes. Empty means "the display
+	// class family" (030000/030200/038000).
+	Classes []string `json:"classes,omitempty"`
+}
+
+// MatchDescriber is implemented by adapters that can describe their PCI match.
+//
+// The control plane renders one NodeFeatureRule per adapter from this, instead of
+// keeping a vendor-ID table inside internal/controller. An adapter that cannot
+// vouch for its IDs (an unverified placeholder) returns an empty VendorIDs list
+// and simply gets no auto-generated rule — a wrong ID would label, and then
+// allocate, somebody else's card.
+type MatchDescriber interface {
+	PCIMatch() PCIMatch
+}
 
 // Capabilities is the hardware/software feature matrix. Every field must reflect
 // what this build can actually do, not what the datasheet says.

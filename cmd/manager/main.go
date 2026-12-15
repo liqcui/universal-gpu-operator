@@ -22,9 +22,9 @@ import (
 	accelv1 "github.com/liqcui/universal-gpu-operator/api/v1alpha1"
 	"github.com/liqcui/universal-gpu-operator/internal/controller"
 	"github.com/liqcui/universal-gpu-operator/internal/scheduler"
-	accelwebhook "github.com/liqcui/universal-gpu-operator/internal/webhook"
 	"github.com/liqcui/universal-gpu-operator/internal/version"
-	_ "github.com/liqcui/universal-gpu-operator/pkg/vendor/all" // register all adapters
+	accelwebhook "github.com/liqcui/universal-gpu-operator/internal/webhook"
+	_ "github.com/liqcui/universal-gpu-operator/pkg/vendors/all" // register all adapters
 )
 
 var scheme = runtime.NewScheme()
@@ -43,7 +43,6 @@ func main() {
 		agentImage    = flag.String("agent-image", "harbor.isuanova.com/suanova/accelerator-agent:v0.1.0", "default agent image")
 		labelerImage  = flag.String("labeler-image", "harbor.isuanova.com/suanova/accelerator-agent:v0.1.0", "default labeler image")
 		validatorImg  = flag.String("validator-image", "busybox:1.36", "default validator image")
-		nfdImage      = flag.String("nfd-image", "registry.k8s.io/nfd/node-feature-discovery:v0.16.4", "NFD image (informational)")
 		enableWebhook = flag.Bool("enable-webhook", true, "serve the pod admission webhook")
 		extenderAddr  = flag.String("extender-addr", "", "optional scheduler extender listen address, e.g. :8888")
 		showVersion   = flag.Bool("version", false, "print version and exit")
@@ -53,6 +52,11 @@ func main() {
 	opts := zap.Options{Development: false}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
+
+	if flag.NArg() > 0 {
+		klog.Errorf("unexpected positional arguments %q (missing quotes around a flag value?)", flag.Args())
+		os.Exit(2)
+	}
 
 	if *showVersion {
 		klog.Infof("%s", version.String())
@@ -84,7 +88,6 @@ func main() {
 		AgentImage:     *agentImage,
 		LabelerImage:   *labelerImage,
 		ValidatorImage: *validatorImg,
-		NFDImage:       *nfdImage,
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		log.Error(err, "create controller")
@@ -98,10 +101,10 @@ func main() {
 	}
 
 	if *extenderAddr != "" {
-		ext := scheduler.New(mgr.GetClient(), scheduler.Options{
-			PreferSameVendor: true,
-			PreferNUMA:       true,
-		})
+		ext := scheduler.New(mgr.GetClient(), scheduler.Options{})
+		// Weights come from spec.scheduling, read per request from the cached
+		// client; the flag only decides whether the server exists.
+		ext.ReadPolicy = true
 		go func() {
 			if err := ext.ListenAndServe(*extenderAddr); err != nil {
 				log.Error(err, "extender server stopped")

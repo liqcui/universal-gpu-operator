@@ -17,27 +17,32 @@ LDFLAGS := -s -w \
 	-X $(PKG)/internal/version.Commit=$(GIT_COMMIT) \
 	-X $(PKG)/internal/version.BuildDate=$(BUILD_DATE)
 
-GOFILES := $(shell find . -name '*.go' -not -path './vendor/*')
-
 .PHONY: all
 all: verify build
 
-## verify: the gate. Fails loudly on the three things that actually break builds.
+## verify: the gate. fmt + vet + test + build + the layering assertion.
 .PHONY: verify
-verify: fmt vet test build
+verify: fmt vet test build vendor-coverage
 	@echo "verify: ok"
 
 .PHONY: fmt
 fmt:
-	@gofmt -l -w $(GOFILES)
-	@test -z "$$(gofmt -l $(GOFILES))" || (echo "gofmt found unformatted files" && exit 1)
+	@gofmt -l -w .
+	@test -z "$$(gofmt -l .)" || (echo "gofmt found unformatted files" && exit 1)
 
 .PHONY: vet
 vet:
 	go vet ./...
 
+# test is deliberately race-free: -race needs cgo and a host C toolchain, which
+# makes the documented gate ("run make verify before trusting anything") fail on a
+# plain golang image. The race build is a separate target.
 .PHONY: test
 test:
+	go test ./... -count=1
+
+.PHONY: test-race
+test-race:
 	go test ./... -race -count=1
 
 .PHONY: build
@@ -51,23 +56,35 @@ build:
 tidy:
 	go mod tidy
 
-# CRDs and RBAC are checked in. Regenerate only when the API types or the
-# kubebuilder markers change, then diff the result — an unexplained diff means a
-# marker was edited by hand and the checked-in YAML no longer matches the types.
+# CRDs are checked in and hand-written, because the delivery environment has no
+# controller-gen. Output goes to .crd-gen/ instead of deploy/crd/ so that running
+# this can never silently drop the schema comments that make the YAML readable.
+#
+# To prove they still match the types: generate, then compare property paths (not
+# text — descriptions are supposed to differ):
+#   make manifests && diff -u .crd-gen/*.yaml deploy/crd/*.yaml | head -50
 .PHONY: manifests
 manifests:
-	controller-gen crd paths=./api/... output:crd:dir=deploy/crd
-	controller-gen rbac:roleName=accelerator-operator paths=./internal/controller/... \
-		output:rbac:dir=deploy/rbac
+	@rm -rf .crd-gen && mkdir -p .crd-gen
+	controller-gen crd paths=./api/v1alpha1/... output:crd:dir=.crd-gen
+	@echo "generated into .crd-gen/ — diff against deploy/crd/ before committing"
+
+# RBAC is NOT generated. deploy/rbac/rbac.yaml defines four service accounts with
+# deliberately different privilege levels, which controller-gen cannot express; a
+# generated role would silently replace them with one over-privileged role.
+.PHONY: manifests-rbac
+manifests-rbac:
+	@echo "deploy/rbac/rbac.yaml is hand-maintained on purpose; see the comment at its top." >&2
+	@exit 1
 
 ## vendor-coverage: proves that adding a vendor did not leak into core code.
-# The core packages must not import any adapter package; only pkg/vendor/all may.
+# The core packages may import the contract (pkg/vendors) but never an adapter.
 .PHONY: vendor-coverage
 vendor-coverage:
-	@bad=$$(go list -deps ./pkg/agent ./internal/controller ./pkg/deviceplugin \
-		| grep 'pkg/vendor/vendors/' || true); \
+	@bad=$$(go list -deps ./pkg/agent ./internal/controller ./pkg/deviceplugin ./pkg/labeler ./pkg/metrics ./pkg/topology \
+		| grep -E 'pkg/vendors/(all|amd|ascend|metax|nvidia|theader)$$' || true); \
 	if [ -n "$$bad" ]; then echo "vendor package imported by core code:"; echo "$$bad"; exit 1; fi; \
-	echo "vendor-coverage: ok (adapters only reachable via pkg/vendor/all)"
+	echo "vendor-coverage: ok (adapters only reachable via pkg/vendors/all)"
 
 .PHONY: image
 image: build

@@ -4,19 +4,19 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/liqcui/universal-gpu-operator/pkg/vendor"
+	"github.com/liqcui/universal-gpu-operator/pkg/vendors"
 )
 
-func dev(uuid string, numa int, health vendor.Health) vendor.Device {
-	return vendor.Device{Vendor: vendor.THead, UUID: uuid, NUMA: numa, Health: health}
+func dev(uuid string, numa int, health vendors.Health) vendors.Device {
+	return vendors.Device{Vendor: vendors.THead, UUID: uuid, NUMA: numa, Health: health}
 }
 
 func TestBuildGroupsByNUMA(t *testing.T) {
-	devices := []vendor.Device{
-		dev("a", 0, vendor.HealthHealthy),
-		dev("b", 0, vendor.HealthHealthy),
-		dev("c", 1, vendor.HealthHealthy),
-		dev("d", 1, vendor.HealthUnhealthy), // excluded: must not appear in a group
+	devices := []vendors.Device{
+		dev("a", 0, vendors.HealthHealthy),
+		dev("b", 0, vendors.HealthHealthy),
+		dev("c", 1, vendors.HealthHealthy),
+		dev("d", 1, vendors.HealthUnhealthy), // excluded: must not appear in a group
 	}
 
 	r := Build(devices)
@@ -39,12 +39,15 @@ func TestBuildGroupsByNUMA(t *testing.T) {
 	// Grouping and per-group device lists must be order-independent, so two scans
 	// with different read orders produce the same annotation. GeneratedAt is
 	// excluded from the fingerprint exactly because it always moves.
-	r2 := Build([]vendor.Device{
-		dev("c", 1, vendor.HealthHealthy),
-		dev("b", 0, vendor.HealthHealthy),
-		dev("a", 0, vendor.HealthHealthy),
+	r2 := Build([]vendors.Device{
+		dev("c", 1, vendors.HealthHealthy),
+		dev("b", 0, vendors.HealthHealthy),
+		dev("a", 0, vendors.HealthHealthy),
 	})
-	if len(r2.Groups) != 2 || r2.Groups[0].NUMA != 0 || r2.Groups[0].Devices[0] != "a" {
+	// Devices are listed by cluster-unique ID ("<vendor>:<uuid>"), not by bare
+	// UUID: the annotation is read by the scheduler, which may be looking at a
+	// mixed-vendor node where a bare UUID is ambiguous.
+	if len(r2.Groups) != 2 || r2.Groups[0].NUMA != 0 || r2.Groups[0].Devices[0] != dev("a", 0, vendors.HealthHealthy).ID() {
 		t.Fatalf("grouping is not order-independent: %+v", r2.Groups)
 	}
 	if Fingerprint(r) != Fingerprint(r2) {
@@ -55,16 +58,16 @@ func TestBuildGroupsByNUMA(t *testing.T) {
 // The fingerprint is what stops the agent from patching a node annotation every
 // 15 seconds forever. It must ignore GeneratedAt and react to real changes.
 func TestFingerprint(t *testing.T) {
-	a := Build([]vendor.Device{dev("a", 0, vendor.HealthHealthy)})
+	a := Build([]vendors.Device{dev("a", 0, vendors.HealthHealthy)})
 	same := a
 	same.GeneratedAt = a.GeneratedAt.Add(10_000_000_000) // 10s later
 	if Fingerprint(a) != Fingerprint(same) {
 		t.Fatal("fingerprint must not depend on GeneratedAt, or every cycle writes")
 	}
 
-	grown := Build([]vendor.Device{
-		dev("a", 0, vendor.HealthHealthy),
-		dev("b", 0, vendor.HealthHealthy),
+	grown := Build([]vendors.Device{
+		dev("a", 0, vendors.HealthHealthy),
+		dev("b", 0, vendors.HealthHealthy),
 	})
 	if Fingerprint(a) == Fingerprint(grown) {
 		t.Fatal("fingerprint must change when a card appears")
@@ -72,16 +75,16 @@ func TestFingerprint(t *testing.T) {
 
 	// A card losing its NUMA locality is a real change even at constant count:
 	// the scheduler stops awarding the NUMA bonus, so the annotation must move.
-	unknown := Build([]vendor.Device{dev("a", -1, vendor.HealthHealthy)})
+	unknown := Build([]vendors.Device{dev("a", -1, vendors.HealthHealthy)})
 	if Fingerprint(a) == Fingerprint(unknown) {
 		t.Fatal("fingerprint must change when locality becomes unknown")
 	}
 }
 
 func TestBuildMarksUnverified(t *testing.T) {
-	devices := []vendor.Device{
-		dev("a", 0, vendor.HealthHealthy),
-		dev("b", -1, vendor.HealthHealthy), // adapter could not read NUMA
+	devices := []vendors.Device{
+		dev("a", 0, vendors.HealthHealthy),
+		dev("b", -1, vendors.HealthHealthy), // adapter could not read NUMA
 	}
 	r := Build(devices)
 	if !r.Unverified {
@@ -93,7 +96,7 @@ func TestBuildMarksUnverified(t *testing.T) {
 }
 
 func TestParseRoundTrip(t *testing.T) {
-	r := Build([]vendor.Device{dev("a", 0, vendor.HealthHealthy)})
+	r := Build([]vendors.Device{dev("a", 0, vendors.HealthHealthy)})
 	raw, err := json.Marshal(r)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
@@ -102,7 +105,7 @@ func TestParseRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	if len(back.Groups) != 1 || back.Groups[0].Devices[0] != "a" {
+	if len(back.Groups) != 1 || back.Groups[0].Devices[0] != dev("a", 0, vendors.HealthHealthy).ID() {
 		t.Fatalf("round trip lost data: %+v", back)
 	}
 

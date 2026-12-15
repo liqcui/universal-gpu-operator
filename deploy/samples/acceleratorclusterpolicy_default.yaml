@@ -30,10 +30,6 @@ spec:
     minVersions:
       theader: "2.3.0"
 
-  runtime:
-    # "validate" only reports. Neither mode restarts containerd.
-    mode: validate
-
   scheduling:
     enabled: false
     preferSameVendor: true
@@ -73,4 +69,6 @@ spec:
     theader:
       enabled: true
     metax:
+      enabled: true
+    intel:
       enabled: true

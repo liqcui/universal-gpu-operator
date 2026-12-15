@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/liqcui/universal-gpu-operator/pkg/discovery"
-	"github.com/liqcui/universal-gpu-operator/pkg/vendor"
+	"github.com/liqcui/universal-gpu-operator/pkg/vendors"
 )
 
 // The /proc layout is the only place where the driver's own numbering appears, so
@@ -181,7 +181,7 @@ func TestEnumerateRequiresSharedControlNodes(t *testing.T) {
 	procRoot := t.TempDir()
 	writeInfo(t, procRoot, "ppu0", infoOne)
 
-	_, err := New().Enumerate(context.Background(), vendor.EnumerateInput{
+	_, err := New().Enumerate(context.Background(), vendors.EnumerateInput{
 		ProcRoot:  procRoot,
 		DevRoot:   t.TempDir(), // empty on purpose
 		SysRoot:   t.TempDir(),
@@ -190,7 +190,7 @@ func TestEnumerateRequiresSharedControlNodes(t *testing.T) {
 	if err == nil {
 		t.Fatal("want an error when /dev/alixpu* is absent")
 	}
-	if !errors.Is(err, vendor.ErrNotReady) {
+	if !errors.Is(err, vendors.ErrNotReady) {
 		t.Fatalf("want ErrNotReady (retryable), got %v", err)
 	}
 }
@@ -199,13 +199,13 @@ func TestEnumerateRequiresSharedControlNodes(t *testing.T) {
 // Reporting zero cards would be indistinguishable from a healthy empty node and
 // the policy would go Ready on a node with 8 dead GPUs.
 func TestEnumerateWithoutProcfsIsNotReady(t *testing.T) {
-	_, err := New().Enumerate(context.Background(), vendor.EnumerateInput{
+	_, err := New().Enumerate(context.Background(), vendors.EnumerateInput{
 		ProcRoot:  t.TempDir(),
 		DevRoot:   t.TempDir(),
 		SysRoot:   t.TempDir(),
 		Discovery: &discovery.Snapshot{},
 	})
-	if !errors.Is(err, vendor.ErrNotReady) {
+	if !errors.Is(err, vendors.ErrNotReady) {
 		t.Fatalf("want ErrNotReady, got %v", err)
 	}
 }
@@ -231,10 +231,10 @@ func TestMatch(t *testing.T) {
 // Collect must not invent metrics. A device with no SMI reading has Usage == nil
 // and produces only the total-memory metric it can derive from procfs.
 func TestCollectOnlyReportsWhatItKnows(t *testing.T) {
-	devices := []vendor.Device{
-		{UUID: "u0", Index: 0, MemoryMiB: 65536, Health: vendor.HealthHealthy},
-		{UUID: "u1", Index: 1, MemoryMiB: 65536, Health: vendor.HealthHealthy,
-			Usage: &vendor.Usage{MemoryUsedMiB: 1024, UtilizationPct: 42, TemperatureC: 55, ECCErrors: 2}},
+	devices := []vendors.Device{
+		{UUID: "u0", Index: 0, MemoryMiB: 65536, Health: vendors.HealthHealthy},
+		{UUID: "u1", Index: 1, MemoryMiB: 65536, Health: vendors.HealthHealthy,
+			Usage: &vendors.Usage{MemoryUsedMiB: 1024, UtilizationPct: 42, TemperatureC: 55, ECCErrors: 2}},
 	}
 
 	metrics, err := New().Collect(context.Background(), devices)
@@ -258,8 +258,7 @@ func TestCollectOnlyReportsWhatItKnows(t *testing.T) {
 		t.Errorf("want 1 used-memory metric (only the device with Usage), got %d", used)
 	}
 
-	if _, err := New().Collect(context.Background(), nil); !errors.Is(err, vendor.ErrUnsupported) {
+	if _, err := New().Collect(context.Background(), nil); !errors.Is(err, vendors.ErrUnsupported) {
 		t.Errorf("want ErrUnsupported for zero devices, got %v", err)
 	}
 }
-

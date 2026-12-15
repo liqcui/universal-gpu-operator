@@ -1,6 +1,9 @@
-# 0006 — 新增一个厂商：六步
+# 0006 — 新增一个厂商：只改 2 个文件
 
-> 目标：加一种卡只改 3 个文件 + 1 行注册 + 1 个 NodeFeatureRule，**不改任何核心代码**。如果做不到，说明契约缺东西，先补契约。
+> **实测基线（Intel 接入）**：新增一个厂商只动 **2 个文件** ——
+> `pkg/vendors/<id>/<id>.go`（新文件）+ `pkg/vendors/all/all.go`（1 行空导入）。
+> 别名改写表、NodeFeatureRule、能力矩阵、资源上报、调度、标签、指标全部由注册表自动获得。
+> 如果哪一步做不到，说明契约缺东西 —— 先补契约，不要改核心代码。
 
 ## 前置：需要先查清的五件事
 
@@ -16,7 +19,7 @@
 
 ## 第一步：实现适配器（1 个文件）
 
-`pkg/vendor/vendors/<id>/<id>.go`：
+`pkg/vendors/<id>/<id>.go`：
 
 ```go
 package foo
@@ -25,19 +28,22 @@ import (
     "context"
 
     "github.com/liqcui/universal-gpu-operator/pkg/discovery"
-    "github.com/liqcui/universal-gpu-operator/pkg/vendor"
+    "github.com/liqcui/universal-gpu-operator/pkg/vendors"
 )
 
-const ID vendor.ID = "foo"
+const ID vendors.ID = "foo"
 
 type Adapter struct{}
 
 func New() *Adapter { return &Adapter{} }
 
-func (a *Adapter) ID() vendor.ID          { return ID }
+// init 注册：import pkg/vendors/all 即生效，重复注册会在进程启动时 panic。
+func init() { vendors.Register(New()) }
+
+func (a *Adapter) ID() vendors.ID          { return ID }
 func (a *Adapter) DisplayName() string    { return "Foo Accelerator" }
-func (a *Adapter) Capabilities() vendor.Capabilities {
-    return vendor.Capabilities{
+func (a *Adapter) Capabilities() vendors.Capabilities {
+    return vendors.Capabilities{
         NeedsRuntimeHook: false,
         Metrics:          true,
         SharedControl:    true,
@@ -48,41 +54,65 @@ func (a *Adapter) Match(d discovery.PCIDevice) bool {
     return d.VendorID == "1234" && strings.HasPrefix(d.Class, "03")
 }
 
-func (a *Adapter) Driver() vendor.DriverProvider   { return driver{} }
-func (a *Adapter) Runtime() vendor.RuntimeProvider { return runtime{} }
+func (a *Adapter) Driver() vendors.DriverProvider   { return driver{} }
+func (a *Adapter) Runtime() vendors.RuntimeProvider { return runtime{} }
 
-func (a *Adapter) Enumerate(ctx context.Context, in vendor.EnumerateInput) ([]vendor.Device, error) {
+func (a *Adapter) Enumerate(ctx context.Context, in vendors.EnumerateInput) ([]vendors.Device, error) {
     // 只读 in.DevRoot / in.SysRoot / in.ProcRoot，便于 fixture 测试
 }
 
-func (a *Adapter) Labels(devices []vendor.Device) map[string]string {
+func (a *Adapter) Labels(devices []vendors.Device) map[string]string {
     return map[string]string{"foo.com/gpu.family": "..."}
 }
 
-func (a *Adapter) Collect(ctx context.Context, devices []vendor.Device) ([]vendor.Metric, error) {
-    return nil, vendor.ErrUnsupported // 或真实实现
+func (a *Adapter) Collect(ctx context.Context, devices []vendors.Device) ([]vendors.Metric, error) {
+    return nil, vendors.ErrUnsupported // 或真实实现
 }
 ```
 
 工程惯例：
 
 - 适配器**不写** `DevNodes` 里的猜测量：所有路径必须 `os.Stat` 过；
-- 无法确认健康的卡 → `Health: vendor.HealthUnknown`，不要默认 Healthy；
-- 所有外部命令走 `exec.CommandContext` 并带超时，禁止裸 `exec.Command`。
+- 无法确认健康的卡 → `Health: vendors.HealthUnknown`，不要默认 Healthy；
+- 设备节点候选集必须按**本厂商命名**过滤后再匹配（参考 `theader.isPerCardNode`）。把 `/dev` 下所有字符设备按 minor 建索引，会让你把 `/dev/tty5` 当成卡发给容器；
+- 所有外部命令走 `exec.CommandContext` 并带超时（参考 `pkg/vendors/theader/smi.go`）。
 
 ## 第二步：注册（1 行）
 
-`pkg/vendor/all/all.go` 追加空导入：
+`pkg/vendors/all/all.go` 追加空导入：
 
 ```go
-import _ "github.com/liqcui/universal-gpu-operator/pkg/vendor/vendors/foo"
+import _ "github.com/liqcui/universal-gpu-operator/pkg/vendors/foo"
 ```
 
-适配器在 `init()` 里 `vendor.Register(New())`。注册表按 ID 排序，保证 `All()` 输出稳定（便于测试与 diff）。
+适配器在 `init()` 里 `vendors.Register(New())`。注册表按 ID 排序，保证 `All()` 输出稳定（便于测试与 diff）。
 
-## 第三步：PCI 检测规则（1 个 YAML 片段）
+## 第三步：把"我是谁"声明出来（两个方法，不是 1 个 YAML）
 
-`internal/component/nfd/manifests` 或代码里追加一条 NodeFeatureRule：
+核心代码不保存任何厂商名单，所以适配器必须自己说清楚两件事：
+
+```go
+// 生态里已有的资源名（迁移期别名用）。可返回多个：Intel 一家就有两个。
+func (a *Adapter) NativeResources() []string {
+    return []string{"foo.com/gpu"}
+}
+
+// PCI 匹配描述，控制面据此自动渲染 NodeFeatureRule。
+// 返回空的 VendorIDs 表示"我还不能担保这个 ID"，此时不会生成任何规则。
+func (a *Adapter) PCIMatch() vendors.PCIMatch {
+    return vendors.PCIMatch{VendorIDs: []string{"1234"}, Classes: discovery.DisplayClasses}
+}
+```
+
+这两条**不是**可选的锦上添花：
+
+| 不实现 | 后果 |
+|---|---|
+| `NativeResources()` | 该厂商的历史清单不会被 webhook 改写，节点也不会额外上报原生资源名 |
+| `PCIMatch()` | 该厂商节点不会自动获得 `accelerator.com/device=true`，agent 的 nodeSelector 选不到它 |
+| `PCIMatch()` 返回占位 ID | 更糟：别人的卡会被标成本厂商并被分配出去（沐曦的 `0x9999` 就因此不产出规则） |
+
+生成出来的 NodeFeatureRule 形如（`accelerator-detection`，由 controller 每轮渲染）：
 
 ```yaml
 - name: foo-accelerator
@@ -93,10 +123,11 @@ import _ "github.com/liqcui/universal-gpu-operator/pkg/vendor/vendors/foo"
   - feature: pci.device
     matchExpressions:
       vendor: {op: In, value: ["1234"]}
-      class: {op: In, value: ["030000", "030200"]}
+      class:  {op: In, value: ["030000", "030200", "038000"]}
 ```
 
-同时确认 NFD 的 `deviceClassWhitelist` 包含 `03`——PPU 踩过的坑，所有 AI 加速卡都会踩。
+值**不带 `0x` 前缀**——这是 NFD 实际报告 `pci.device` 的格式（已对照 NFD 源码核实）。同时确认 NFD 的
+`deviceClassWhitelist` 包含 `03`：PPU 踩过的坑，所有 AI 加速卡都会踩。
 
 ## 第四步：能力矩阵与文档（如实填写）
 
@@ -105,11 +136,15 @@ import _ "github.com/liqcui/universal-gpu-operator/pkg/vendor/vendors/foo"
 ## 第五步：测试（fixture，不需要真机）
 
 ```
-pkg/vendor/vendors/foo/testdata/
+pkg/vendors/foo/testdata/
 ├── sys/bus/pci/devices/0000:3b:00.0/{vendor,class,device,numa_node}
-├── proc/driver/foo/devices/0/information
-└── dev/  (只读路径列表，rdev 校验用注入的期望值)
+├── sys/bus/pci/devices/0000:3b:00.0/drm/{card3,renderD131}   # 卡号≠索引，故意的
+├── sys/class/drm/card3/device/{device,mem_info_vram_total}
+└── dev/dri/{card3,renderD131} + dev/dri/by-path/
 ```
+
+> Windows 上无法创建带 `:` 的目录（PCI BDF 含冒号），所以 fixture 用例在 Windows 上会 SKIP 并说明原因，
+> 在 Linux 上必须真的跑（见 `pkg/vendors/intel`）。
 
 断言三件事：
 
@@ -117,7 +152,7 @@ pkg/vendor/vendors/foo/testdata/
 2. `Enumerate` 在 fixture 下返回期望的 device 数、UUID、NUMA；
 3. 缺共享控制节点时 `Enumerate` 返回错误或全部 Unknown（取决于你的策略，但要一致）。
 
-## 第六步：样例与端到端
+## 第六步：端到端验证（三处必须一致）
 
 在 `deploy/samples/` 加一个 `acceleratorpolicy_foo.yaml`，并在真机跑：
 

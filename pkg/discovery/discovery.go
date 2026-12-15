@@ -211,3 +211,36 @@ func ParseHexUint(s string) (uint64, error) {
 func MatchClassPrefix(class, prefix string) bool {
 	return strings.HasPrefix(NormalizeHex(class), NormalizeHex(prefix))
 }
+
+// DisplayClasses is the PCI class family every GPU/accelerator lives in:
+// 030000 (VGA), 030200 (3D controller) and 038000 (other display). Adapters use
+// it as the `class` match of the generated NodeFeatureRule.
+var DisplayClasses = []string{"030000", "030200", "038000"}
+
+// DRMNodeNames returns the DRM device names ("card0", "renderD128") that belong to
+// one PCI function, read from /sys/bus/pci/devices/<bdf>/drm.
+//
+// This is the only reliable card→node mapping for vendors whose numbering is not
+// index-based. Guessing "renderD(128+index)" breaks the moment one card is bound to
+// vfio, a second driver owns another card, or the kernel reuses a freed minor — and
+// the guess is silent, because a wrong render node still opens.
+//
+// Missing entries are not an error: a GPU with no render node is reported by the
+// caller as HealthUnknown, which is the honest state.
+func DRMNodeNames(sysRoot, bdf string) (card, render string, err error) {
+	dir := filepath.Join(sysRoot, "bus", "pci", "devices", bdf, "drm")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", "", err
+	}
+	for _, e := range entries {
+		name := e.Name()
+		switch {
+		case card == "" && strings.HasPrefix(name, "card"):
+			card = name
+		case render == "" && strings.HasPrefix(name, "renderD"):
+			render = name
+		}
+	}
+	return card, render, nil
+}

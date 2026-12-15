@@ -23,17 +23,17 @@ Provider    —— 这个厂商**怎么**做：驱动怎么校验、运行时怎
 ```bash
 # 必须返回空
 go list -deps ./internal/controller ./pkg/deviceplugin ./pkg/labeler \
-  | grep 'pkg/vendor/vendors/'
+  | grep 'pkg/vendors/'
 ```
 
 允许出现厂商名的地方只有四处：
 
-1. `pkg/vendor/vendors/*`（适配器本体）；
-2. `pkg/vendor/all/all.go`（空导入注册）；
+1. `pkg/vendors/*`（适配器本体）；
+2. `pkg/vendors/all/all.go`（空导入注册）；
 3. `deploy/samples/*`（示例清单里写真实型号做人话说明）；
 4. `docs/*`（能力矩阵）。
 
-`pkg/vendor` 公共类型里如果需要判断"这个厂商是否支持 X"，用 `Capabilities` 字段，不用 `switch vendorID`。一旦有人在核心代码里写了 `if vendor == "nvidia"`，就说明适配器契约缺一个能力位——补字段，不改分支。
+`pkg/vendors` 公共类型里如果需要判断"这个厂商是否支持 X"，用 `Capabilities` 字段，不用 `switch vendorID`。一旦有人在核心代码里写了 `if vendor == "nvidia"`，就说明适配器契约缺一个能力位——补字段，不改分支。
 
 ## 3. 能力诚实：不支持就报错，不静默降级
 
@@ -60,7 +60,7 @@ detect vendor → vendor.Runtime().Required()?
    ├─ false → 跳过（记 profile.runtime.required=false）
    └─ true  → 检查宿主是否已就绪（如 nvidia-container-runtime 在 containerd 的 runtime handler 里）
               ├─ 已就绪 → 记录版本，继续
-              └─ 未就绪 → 尝试配置（需 spec.runtime.mode=managed）
+              └─ 未就绪 → 报告缺什么（本工程从不改 containerd 配置）
                           └─ 失败 → 节点 ready=false，reason=RuntimeNotConfigured
 ```
 
@@ -79,7 +79,7 @@ type DriverProvider interface {
 }
 ```
 
-默认 `mode=validate`，`Install` 对多数厂商返回 `ErrUnsupported`。理由：离线场景驱动由装机镜像管，双所有者比没有所有者更糟。这条在 [ADR-0005](decisions/0005-validate-only-driver.md) 有完整论证。
+默认 `mode=validate`，`Install` 对多数厂商返回 `ErrUnsupported`。理由：离线场景驱动由装机镜像管，双所有者比没有所有者更糟。这条在 [ADR-0005](../decisions/0005-validate-only-driver.md) 有完整论证。
 
 ## 6. 单一真相：发现只做一次
 
@@ -103,9 +103,9 @@ profile.Write(snapshot)
 
 - 资源名与标签前缀集中在 `pkg/resource`，其他包**只能**引用常量，不许拼字符串；
 - 指标名集中在 `pkg/metrics` 的 `const` 块，DCGM 兼容别名映射表也在这里；
-- 设备 ID 的构造/解析只有 `vendor.ParseDeviceID` / `vendor.Device.ID()` 两个入口。
+- 设备 ID 的构造/解析只有 `vendors.ParseDeviceID` / `vendors.Device.ID()` 两个入口。
 
-`grep -rn '"nvidia.com/gpu"' --include=*.go` 应该只命中 `pkg/vendor/vendors/nvidia` 与测试。命中别处就是契约泄漏。
+`grep -rn '"nvidia.com/gpu"' --include=*.go` 应该只命中 `pkg/vendors/nvidia` 与测试。命中别处就是契约泄漏。
 
 ## 8. 失败模式
 

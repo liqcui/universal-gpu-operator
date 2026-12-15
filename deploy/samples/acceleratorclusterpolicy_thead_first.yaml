@@ -19,9 +19,6 @@ spec:
       theader: "2.3.0"
       nvidia: "535.0.0"
 
-  runtime:
-    mode: validate
-
   scheduling:
     # On, because a heterogeneous cluster where a 2-card pod lands one card on
     # each NUMA node is measurably slower and nobody notices until the benchmark.

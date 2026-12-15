@@ -6,16 +6,16 @@ import (
 	"fmt"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
-	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
 	"github.com/liqcui/universal-gpu-operator/pkg/discovery"
-	"github.com/liqcui/universal-gpu-operator/pkg/vendor"
+	"github.com/liqcui/universal-gpu-operator/pkg/vendors"
 )
 
 // profileGVK identifies the AcceleratorNodeProfile CRD.
@@ -25,19 +25,73 @@ var profileGVK = schema.GroupVersionResource{
 	Resource: "acceleratornodeprofiles",
 }
 
-// writeProfile upserts the per-node profile using an unstructured client.
-//
-// Deliberately unstructured: the node agent should not need the controller's typed
-// scheme, and this keeps pkg/agent free of api/ imports (layering rule in 0003).
-func writeProfile(ctx context.Context, k8s kubernetes.Interface, nodeName string,
-	snap *discovery.Snapshot, states []VendorState, devices []vendor.Device) error {
+// profileFieldManager is the SSA owner of the profile status.
+const profileFieldManager = "universal-gpu-operator/node-agent"
 
-	dyn, err := dynamicFrom(k8s)
+// writeProfile upserts the per-node profile.
+//
+// Two constraints shape this function:
+//
+//   - The profile's *spec* is required by the CRD schema (nodeName), so the
+//     object must be created before its status subresource can be written. A
+//     server-side apply against the status subresource alone fails with 404 on
+//     the first cycle after a node is added — which is exactly when it matters.
+//   - The agent has no typed scheme for this CRD on purpose (layering rule in
+//     0003), so everything here is unstructured.
+func (a *Agent) writeProfile(ctx context.Context, snap *discovery.Snapshot, states []VendorState) error {
+	dyn, err := a.dynamicClient()
 	if err != nil {
 		return err
 	}
+	ri := dyn.Resource(profileGVK)
 
-	vendors := make([]interface{}, 0, len(states))
+	body := map[string]interface{}{
+		"apiVersion": "accelerator.example.com/v1alpha1",
+		"kind":       "AcceleratorNodeProfile",
+		"metadata": map[string]interface{}{
+			"name": a.cfg.NodeName,
+			"labels": map[string]interface{}{
+				"app.kubernetes.io/managed-by": "universal-gpu-operator",
+			},
+		},
+		"spec": map[string]interface{}{"nodeName": a.cfg.NodeName},
+	}
+
+	live, err := ri.Get(ctx, a.cfg.NodeName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		u := &unstructured.Unstructured{Object: body}
+		live, err = ri.Create(ctx, u, metav1.CreateOptions{FieldManager: profileFieldManager})
+		if err != nil {
+			return fmt.Errorf("create profile: %w", err)
+		}
+	} else if err != nil {
+		return fmt.Errorf("get profile: %w", err)
+	}
+
+	status := a.profileStatus(snap, states)
+	// observedGeneration must describe the object it was observed on: reporting a
+	// constant would tell every reader the report is always up to date.
+	status["observedGeneration"] = live.GetGeneration()
+
+	statusBody := map[string]interface{}{
+		"apiVersion": "accelerator.example.com/v1alpha1",
+		"kind":       "AcceleratorNodeProfile",
+		"metadata":   map[string]interface{}{"name": a.cfg.NodeName},
+		"status":     status,
+	}
+	raw, err := json.Marshal(statusBody)
+	if err != nil {
+		return fmt.Errorf("marshal profile status: %w", err)
+	}
+	if _, err := ri.Namespace("").Patch(ctx, a.cfg.NodeName, types.ApplyPatchType, raw,
+		metav1.PatchOptions{FieldManager: profileFieldManager, Force: boolPtr(true)}, "status"); err != nil {
+		return fmt.Errorf("apply profile status: %w", err)
+	}
+	return nil
+}
+
+func (a *Agent) profileStatus(snap *discovery.Snapshot, states []VendorState) map[string]interface{} {
+	vendorList := make([]interface{}, 0, len(states))
 	for _, st := range states {
 		devList := make([]interface{}, 0, len(st.Devices))
 		for _, d := range st.Devices {
@@ -53,55 +107,60 @@ func writeProfile(ctx context.Context, k8s kubernetes.Interface, nodeName string
 				"capabilities": capabilitiesMap(d.Capabilities),
 			})
 		}
-		vendors = append(vendors, map[string]interface{}{
+		driver := driverMap(st.Driver)
+		// An adapter that never got as far as the driver check leaves Driver
+		// zero-valued; saying "ready=false, no modules" without the reason would
+		// read as "driver installed but broken". The vendor reason is the truth.
+		if st.Reason != "" && !st.Driver.Ready && driver["message"] == "" {
+			driver["message"] = st.Reason
+		}
+		vendorList = append(vendorList, map[string]interface{}{
 			"id":      string(st.ID),
 			"ready":   st.Ready,
 			"reason":  st.Reason,
-			"driver":  driverMap(st.Driver),
+			"driver":  driver,
 			"runtime": runtimeMap(st.Runtime),
 			"devices": devList,
+			// Capabilities are static per adapter, but publishing them per vendor
+			// is what lets the scheduler answer "can this node MIG?" without
+			// reading adapter code.
+			"capabilities": capabilitiesMap(vendorCapabilities(st.ID)),
 		})
 	}
 
-	body := map[string]interface{}{
-		"apiVersion": "accelerator.example.com/v1alpha1",
-		"kind":       "AcceleratorNodeProfile",
-		"metadata": map[string]interface{}{
-			"name": nodeName,
-			"labels": map[string]interface{}{
-				"app.kubernetes.io/managed-by": "universal-gpu-operator",
-			},
-		},
-		"spec": map[string]interface{}{"nodeName": nodeName},
-		"status": map[string]interface{}{
-			"observedGeneration": int64(1),
-			"lastUpdated":        metav1.Now().UTC().Format(time.RFC3339),
-			"vendors":            vendors,
-			"warnings":           snap.Warnings,
-		},
+	return map[string]interface{}{
+		"lastUpdated": metav1.Now().UTC().Format(time.RFC3339),
+		"vendors":     vendorList,
+		"warnings":    snap.Warnings,
 	}
-
-	u := &unstructured.Unstructured{Object: body}
-	_, err = dyn.Resource(profileGVK).Patch(ctx, nodeName, types.ApplyPatchType, mustJSON(body),
-		metav1.PatchOptions{FieldManager: "universal-gpu-operator", Force: boolPtr(true)}, "status")
-	if err != nil {
-		return fmt.Errorf("apply profile: %w", err)
-	}
-	_ = devices
-	return nil
 }
 
-// dynamicFrom reuses the rest config behind the typed client. A fresh config is
-// cheaper than plumbing the *rest.Config through every caller.
-func dynamicFrom(kubernetes.Interface) (dynamic.Interface, error) {
+func vendorCapabilities(id vendors.ID) vendors.Capabilities {
+	caps, _ := vendors.CapabilitiesOf(id)
+	return caps
+}
+
+// dynamicClient lazily builds (and then reuses) the dynamic client.
+//
+// Rebuilding it per cycle re-reads the service-account token and re-parses the
+// cluster CA on every reconcile — measurable at fleet scale, and pointless.
+func (a *Agent) dynamicClient() (dynamic.Interface, error) {
+	if a.dyn != nil {
+		return a.dyn, nil
+	}
 	cfg, err := rest.InClusterConfig()
 	if err != nil {
 		return nil, err
 	}
-	return dynamic.NewForConfig(cfg)
+	dyn, err := dynamic.NewForConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	a.dyn = dyn
+	return dyn, nil
 }
 
-func driverMap(d vendor.DriverInfo) map[string]interface{} {
+func driverMap(d vendors.DriverInfo) map[string]interface{} {
 	mods := map[string]interface{}{}
 	for k, v := range d.Modules {
 		mods[k] = v
@@ -119,7 +178,7 @@ func driverMap(d vendor.DriverInfo) map[string]interface{} {
 	}
 }
 
-func runtimeMap(r vendor.RuntimeInfo) map[string]interface{} {
+func runtimeMap(r vendors.RuntimeInfo) map[string]interface{} {
 	return map[string]interface{}{
 		"name":     r.Name,
 		"version":  r.Version,
@@ -129,7 +188,7 @@ func runtimeMap(r vendor.RuntimeInfo) map[string]interface{} {
 	}
 }
 
-func capabilitiesMap(c vendor.Capabilities) map[string]interface{} {
+func capabilitiesMap(c vendors.Capabilities) map[string]interface{} {
 	return map[string]interface{}{
 		"needsRuntimeHook": c.NeedsRuntimeHook,
 		"cdi":              c.CDI,
@@ -142,11 +201,3 @@ func capabilitiesMap(c vendor.Capabilities) map[string]interface{} {
 }
 
 func boolPtr(b bool) *bool { return &b }
-
-func mustJSON(v interface{}) []byte {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return []byte("{}")
-	}
-	return b
-}

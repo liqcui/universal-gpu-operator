@@ -29,12 +29,26 @@ spec:
     enabled: true
     preferNUMA: true
     preferSameVendor: true
-    listenAddr: ":8888"
 ```
 
-2. Uncomment `--extender-addr=:8888` in `deploy/manager/deployment.yaml` and
-   expose it (`accelerator-webhook` Service already selects the manager pods; add
-   an `extender` port, or use the Pod IP via hostNetwork).
+`enabled` only turns the *scoring* on or off; the HTTP listener is the manager's
+`--extender-addr` flag. Two switches on purpose: editing kube-scheduler's config is
+a control-plane change that this operator will not perform implicitly, so "the
+server exists" and "the policy prefers NUMA" are separate decisions.
+
+2. Uncomment `--extender-addr=:8888` in `deploy/manager/deployment.yaml`, and
+   create the Service the scheduler will call (the manager Deployment already
+   declares the `extender` container port):
+
+```bash
+kubectl -n accelerator-system create service clusterip accelerator-extender \
+  --tcp=8888:8888 --dry-run=client -o yaml \
+  | kubectl label --local -f - app.kubernetes.io/part-of=universal-gpu-operator -o yaml \
+  | kubectl apply -f -
+# then pin the selector to the manager pods:
+kubectl -n accelerator-system patch svc accelerator-extender \
+  -p '{"spec":{"selector":{"app.kubernetes.io/name":"universal-gpu-operator"}}}'
+```
 
 3. Point the scheduler at it. This is a **cluster-wide, control-plane edit** —
    which is why the operator never does it itself.
@@ -47,9 +61,9 @@ profiles:
     plugins:
       extender:
         - urlPrefix: "http://accelerator-extender.accelerator-system.svc:8888"
-          # Empty filterVerb: capacity is already enforced by the device plugin's
-          # advertised allocatable, so /filter would only duplicate it. Scoring is
-          # where the local knowledge lives.
+          # /filter re-checks capacity against the label when allocatable has not
+          # caught up yet, and answers in the same shape the scheduler asked in.
+          filterVerb: "/filter"
           prioritizeVerb: "/prioritize"
           weight: 10
           # Only called for pods the extender recognises; the handler returns an

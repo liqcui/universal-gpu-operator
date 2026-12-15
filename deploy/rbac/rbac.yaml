@@ -83,6 +83,12 @@ rules:
   - apiGroups: ["nfd.k8s.io", "nfd.k8s-sigs.io"]
     resources: ["nodefeaturerules"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+    # Leader election. Without this the manager cannot acquire its lease and
+    # CrashLoopBackOffs with `leases.coordination.k8s.io is forbidden`, because
+    # the deployment does not set --leader-elect=false.
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

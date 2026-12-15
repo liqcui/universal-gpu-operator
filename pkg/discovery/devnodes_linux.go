@@ -26,24 +26,11 @@ func ScanDevNodes(devRoot string) ([]DevNode, error) {
 			continue
 		}
 		full := filepath.Join(devRoot, e.Name())
-		fi, err := os.Stat(full)
+		dn, err := StatDevNode(full)
 		if err != nil {
 			continue
 		}
-		if fi.Mode()&os.ModeCharDevice == 0 {
-			continue
-		}
-		st, ok := fi.Sys().(*syscall.Stat_t)
-		if !ok {
-			continue
-		}
-		rdev := uint64(st.Rdev)
-		out = append(out, DevNode{
-			Path:  full,
-			Major: DevMajor(rdev),
-			Minor: DevMinor(rdev),
-			Rdev:  rdev,
-		})
+		out = append(out, dn)
 	}
 
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
@@ -51,10 +38,17 @@ func ScanDevNodes(devRoot string) ([]DevNode, error) {
 }
 
 // StatDevNode stats one device node and returns its numbers.
+//
+// Only character devices are reported: a card exposed as a block device is not
+// something a container can be given, and including it would make
+// "node exists" checks lie.
 func StatDevNode(path string) (DevNode, error) {
 	fi, err := os.Stat(path)
 	if err != nil {
 		return DevNode{}, err
+	}
+	if fi.Mode()&os.ModeCharDevice == 0 {
+		return DevNode{}, os.ErrInvalid
 	}
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	if !ok {
@@ -62,28 +56,4 @@ func StatDevNode(path string) (DevNode, error) {
 	}
 	rdev := uint64(st.Rdev)
 	return DevNode{Path: path, Major: DevMajor(rdev), Minor: DevMinor(rdev), Rdev: rdev}, nil
-}
-
-// Exists reports whether a device node exists.
-func Exists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
-}
-
-// MakeRdev builds a dev_t the way glibc's gnu_dev_makedev does.
-func MakeRdev(major, minor uint32) uint64 {
-	return uint64(major&0xfff)<<8 |
-		uint64(minor&0xff) |
-		uint64(minor)&^uint64(0xff)<<12 |
-		uint64(major)&^uint64(0xfff)<<32
-}
-
-// DevMajor extracts the major number from a dev_t.
-func DevMajor(rdev uint64) uint32 {
-	return uint32((rdev>>8)&0xfff) | uint32((rdev>>32)&^uint64(0xfff))
-}
-
-// DevMinor extracts the minor number from a dev_t.
-func DevMinor(rdev uint64) uint32 {
-	return uint32(rdev&0xff) | uint32((rdev>>12)&^uint64(0xff))
 }

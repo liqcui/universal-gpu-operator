@@ -84,8 +84,6 @@ spec:
                       type: string
                     nodeLabeler:
                       type: string
-                    nfd:
-                      type: string
                     validator:
                       type: string
                 compatibility:
@@ -123,34 +121,22 @@ spec:
                       additionalProperties:
                         type: string
                       description: 'Per-vendor minimum driver version, e.g. {"theader": "2.3.0"}.'
-                runtime:
-                  type: object
-                  properties:
-                    mode:
-                      type: string
-                      enum:
-                        - validate
-                        - managed
-                      default: validate
-                      description: >-
-                        validate reports whether the container runtime integration
-                        needed by a vendor is installed. Neither mode ever restarts
-                        containerd.
                 scheduling:
                   type: object
                   properties:
                     enabled:
                       type: boolean
-                      description: Serve the kube-scheduler extender.
+                      description: >-
+                        Turn on the extender's scoring bonuses. The HTTP server is
+                        started by the manager's --extender-addr flag, because
+                        editing the kube-scheduler config is a cluster-wide action
+                        this operator does not perform implicitly.
                     preferSameVendor:
                       type: boolean
                       description: Prefer nodes whose vendor matches the pod's accelerator.com/vendor hint.
                     preferNUMA:
                       type: boolean
                       description: Prefer nodes where all requested cards fit in one NUMA group.
-                    listenAddr:
-                      type: string
-                      description: Extender bind address, e.g. ":8888".
                 components:
                   type: object
                   description: >-
@@ -188,7 +174,7 @@ spec:
                   type: object
                   description: >-
                     Per-vendor overrides keyed by adapter ID: nvidia, amd, ascend,
-                    theader, metax. Unknown IDs are reported as VendorMismatch, not
+                    theader, metax, intel. Unknown IDs are reported as VendorMismatch, not
                     rejected, so a policy written for a richer build still applies.
                   additionalProperties:
                     type: object
@@ -200,18 +186,10 @@ spec:
                         enum:
                           - validate
                           - managed
-                      image:
-                        type: string
-                      version:
-                        type: string
-                      args:
-                        type: array
-                        items:
-                          type: string
-                      env:
-                        type: object
-                        additionalProperties:
-                          type: string
+                        description: >-
+                          managed is accepted and then explicitly refused by the
+                          agent (ADR-0005), so the request fails loudly per node
+                          instead of being silently downgraded to validate.
             status:
               type: object
               properties:

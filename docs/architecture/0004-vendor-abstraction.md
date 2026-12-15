@@ -25,10 +25,21 @@
 
 `Vendor` 是必须实现的；`PartitionProvider` 通过类型断言探测。
 
+另外两个**可选的声明式接口**决定了"新增厂商要不要改核心代码"：
+
+| 接口 | 方法 | 谁在用 | 不实现的后果 |
+|---|---|---|---|
+| `NativeResourceProvider` | `NativeResources() []string` | `internal/webhook`（别名改写表）、`pkg/agent`（原生资源别名端点） | 该厂商的历史清单不会被自动改写；核心代码里**没有**兜底表 |
+| `MatchDescriber` | `PCIMatch() vendors.PCIMatch` | `internal/controller`（渲染 NodeFeatureRule） | 该厂商不会自动获得 PCI 检测规则，需要人工打标签 |
+
+这两个接口存在的理由很具体：它们的读者是**控制面**，而控制面不允许出现厂商名单。把
+`nvidia.com/gpu`、`10de` 这类常量写进 webhook/controller，就等于每接一家卡都要改核心代码——
+那正是本工程要避免的事。实现它们是声明式的（返回几个字符串/结构体），不是逻辑。
+
 ## 2. 数据结构
 
 ```go
-type ID string   // "nvidia" | "amd" | "theader" | "metax" | "ascend"
+type ID string   // "nvidia" | "amd" | "theader" | "metax" | "ascend" | "intel"
 
 type Device struct {
     Vendor    ID
@@ -98,7 +109,7 @@ var (
 
 **保留上一次列表**这条很关键：解析失败是瞬时的（`/proc` 读一半），如果直接清空，正在运行的 Pod 会被 kubelet 判为 `UnexpectedAdmissionError`。宁可短暂滞后，不可清空。
 
-## 5. 五个适配器的实现要点
+## 5. 六个适配器的实现要点
 
 ### nvidia
 
@@ -134,6 +145,21 @@ var (
 - 枚举：`/dev/davinci0..N`；共享节点 `/dev/davinci_manager`、`/dev/devmm_svm`、`/dev/hisi_hdc`。
 - 运行时：**必须** `ascend-docker-runtime`（NeedsRuntimeHook=true），否则容器内看不到 `libascend*`。
 - 资源：统一资源 + 原生 `huawei.com/Ascend910`（昇腾生态普遍硬编码该资源名，建议开别名）。
+
+### intel（Intel，第六家，用于验证"解耦"是否真的成立）
+
+- 匹配：`8086`，class `0300/0302/0380`。**class 过滤是必须的**：8086 同时是 Intel 网卡的 vendor ID，
+  不过滤的话一台插满 25GbE 的机器会看起来有 8 张 GPU。
+- 驱动：`driver.AnyOf{Modules: ["i915","xe"]}`。同一批硬件可能由 legacy `i915` 或新 `xe` KMD 接管，
+  一台机器只会有一个；用 `Inspector`（要求全部加载）会把**所有健康的 Intel 节点**判成驱动缺失。
+- 枚举：`/sys/bus/pci/devices/<bdf>/drm` 读出 `cardN` / `renderD<M>`。**不要**用 `renderD128+i`
+  猜编号：一张卡绑到 vfio 或内核复用 minor 之后，猜测依然会"成功"，只是拿到别人的节点。
+- 挂载：`/dev/dri/by-path` 目录通过 `Device.Mounts` 注入，Intel 的 UMD 靠它解析硬件属性。
+  这是契约里 `Mounts` 字段存在的第一个真实用例。
+- 原生资源：`gpu.intel.com/i915` 与 `gpu.intel.com/xe`（上游 Intel GPU plugin 按 KMD 分两个资源名）。
+  一个适配器声明多个名字，是核心别名表被删除的直接原因。
+- 指标：`Metrics=false`。Intel 的计数器来自 `intel_gpu_top`（需要 CAP_PERFMON 与宿主工具），
+  编一个"看起来像利用率"的 sysfs 数字只会让人误解。
 
 ## 6. 为什么适配器不 import client-go
 

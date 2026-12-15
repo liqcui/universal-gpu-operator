@@ -8,6 +8,9 @@ import (
 
 	accelv1 "github.com/liqcui/universal-gpu-operator/api/v1alpha1"
 	"github.com/liqcui/universal-gpu-operator/pkg/resource"
+	// The default alias table is built from the compile-time registry, so the test
+	// binary must link the adapters exactly as cmd/manager does.
+	_ "github.com/liqcui/universal-gpu-operator/pkg/vendors/all"
 )
 
 func podWith(limits map[corev1.ResourceName]string) *corev1.Pod {
@@ -34,10 +37,10 @@ func policy(aliases map[string]string) *accelv1.AcceleratorClusterPolicy {
 func TestRewriteMergesByMaxNotSum(t *testing.T) {
 	h := &Handler{}
 	pod := podWith(map[corev1.ResourceName]string{
-		"nvidia.com/gpu":       "1",
-		resource.Unified:       "4",
-		corev1.ResourceCPU:     "2",
-		corev1.ResourceMemory:  "1Gi",
+		"nvidia.com/gpu":      "1",
+		resource.Unified:      "4",
+		corev1.ResourceCPU:    "2",
+		corev1.ResourceMemory: "1Gi",
 	})
 
 	if !h.rewriteResources(pod, policy(nil), resource.Unified) {

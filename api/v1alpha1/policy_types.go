@@ -243,7 +243,3 @@ type AcceleratorClusterPolicyList struct {
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []AcceleratorClusterPolicy `json:"items"`
 }
-
-func init() {
-	SchemeBuilder.Register(&AcceleratorClusterPolicy{}, &AcceleratorClusterPolicyList{})
-}

@@ -2,8 +2,13 @@ package deviceplugin
 
 import (
 	"context"
+	"net"
+	"path/filepath"
+	"runtime"
 	"testing"
+	"time"
 
+	"google.golang.org/grpc"
 	pluginapi "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
 
 	"github.com/liqcui/universal-gpu-operator/pkg/vendors"
@@ -95,5 +100,36 @@ func TestAllocateFallsBackToDeviceNodes(t *testing.T) {
 	}
 	if cresp.Envs["NVIDIA_VISIBLE_DEVICES"] != "GPU-x" {
 		t.Fatalf("NVIDIA_VISIBLE_DEVICES = %q", cresp.Envs["NVIDIA_VISIBLE_DEVICES"])
+	}
+}
+
+// grpc.NewClient is lazy: it only parses the target. This test proves the unix
+// resolver + custom dialer still establish the connection on the first RPC
+// after replacing the deprecated DialContext + WithBlock pair.
+func TestDialUnixConnectsOnFirstRPC(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("unix-domain sockets are exercised on linux")
+	}
+
+	socket := filepath.Join(t.TempDir(), "plugin.sock")
+	lis, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := grpc.NewServer()
+	pluginapi.RegisterDevicePluginServer(srv, NewEndpoint("example.com/gpu", nil))
+	go func() { _ = srv.Serve(lis) }()
+	defer srv.Stop()
+
+	conn, err := dialUnix(socket)
+	if err != nil {
+		t.Fatalf("dialUnix: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, err := pluginapi.NewDevicePluginClient(conn).GetDevicePluginOptions(ctx, &pluginapi.Empty{}); err != nil {
+		t.Fatalf("RPC over lazily connected client: %v", err)
 	}
 }

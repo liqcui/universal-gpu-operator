@@ -109,7 +109,3 @@ type AcceleratorNodeProfileList struct {
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []AcceleratorNodeProfile `json:"items"`
 }
-
-func init() {
-	SchemeBuilder.Register(&AcceleratorNodeProfile{}, &AcceleratorNodeProfileList{})
-}

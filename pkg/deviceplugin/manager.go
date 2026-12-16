@@ -135,7 +135,7 @@ func (m *Manager) register(ctx context.Context, name string, ep *Endpoint) error
 	}
 
 	kubeletSock := filepath.Join(m.DevicePluginDir, "kubelet.sock")
-	conn, err := dialUnix(ctx, kubeletSock)
+	conn, err := dialUnix(kubeletSock)
 	if err != nil {
 		return fmt.Errorf("dial kubelet: %w", err)
 	}
@@ -146,7 +146,9 @@ func (m *Manager) register(ctx context.Context, name string, ep *Endpoint) error
 		Endpoint:     filepath.Base(ep.SocketPath()),
 		ResourceName: name,
 	}
-	if _, err := pluginapi.NewRegistrationClient(conn).Register(ctx, req); err != nil {
+	regCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if _, err := pluginapi.NewRegistrationClient(conn).Register(regCtx, req); err != nil {
 		return fmt.Errorf("register: %w", err)
 	}
 	klog.Infof("registered %s with kubelet (endpoint %s)", name, req.Endpoint)
@@ -156,9 +158,11 @@ func (m *Manager) register(ctx context.Context, name string, ep *Endpoint) error
 func waitForEndpoint(ctx context.Context, socket string) error {
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		conn, err := dialUnix(ctx, socket)
+		conn, err := dialUnix(socket)
 		if err == nil {
-			_, err = pluginapi.NewDevicePluginClient(conn).GetDevicePluginOptions(ctx, &pluginapi.Empty{})
+			probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			_, err = pluginapi.NewDevicePluginClient(conn).GetDevicePluginOptions(probeCtx, &pluginapi.Empty{})
+			cancel()
 			_ = conn.Close()
 			if err == nil {
 				return nil

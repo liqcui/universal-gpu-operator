@@ -356,11 +356,14 @@ func SocketName(resourceName string) string {
 	return safe + "-device-plugin.sock"
 }
 
-// dialUnix opens a gRPC client to a unix socket.
-func dialUnix(ctx context.Context, socket string) (*grpc.ClientConn, error) {
-	return grpc.DialContext(ctx, "unix:"+socket,
+// dialUnix creates a lazily connecting gRPC client for a unix socket.
+//
+// grpc.NewClient replaced the deprecated grpc.DialContext + WithBlock pair.
+// The connection is established by the first RPC, so callers must bound that
+// RPC with their own context.
+func dialUnix(socket string) (*grpc.ClientConn, error) {
+	return grpc.NewClient("unix:"+socket,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithBlock(),
 		grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
 			var d net.Dialer
 			return d.DialContext(ctx, "unix", strings.TrimPrefix(addr, "unix:"))

@@ -1,8 +1,11 @@
 package agent
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 
+	"github.com/liqcui/universal-gpu-operator/pkg/discovery"
 	"github.com/liqcui/universal-gpu-operator/pkg/resource"
 	"github.com/liqcui/universal-gpu-operator/pkg/vendors"
 	_ "github.com/liqcui/universal-gpu-operator/pkg/vendors/all"
@@ -121,4 +124,24 @@ func keys(m map[string][]vendors.Device) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+// The profile schema types warnings/vendors as arrays. A nil []string marshals
+// to JSON null, and the API server rejects the WHOLE status apply with
+// `status.warnings: Invalid value: "null"` — silently discarding every profile
+// on cluster-c even though the cards were enumerated.
+func TestProfileStatusNeverMarshalsNilArrays(t *testing.T) {
+	a := newAgent(t, ModeNative)
+	status := a.profileStatus(&discovery.Snapshot{}, nil)
+
+	raw, err := json.Marshal(status)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if strings.Contains(string(raw), `"warnings":null`) {
+		t.Fatalf("warnings must be [] not null: %s", raw)
+	}
+	if strings.Contains(string(raw), `"vendors":null`) {
+		t.Fatalf("vendors must be [] not null: %s", raw)
+	}
 }

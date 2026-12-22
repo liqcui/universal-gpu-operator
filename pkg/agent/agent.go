@@ -39,9 +39,12 @@ type Config struct {
 	ProcRoot        string
 	SDKPath         string
 	MetricsAddr     string
-	Period          time.Duration
-	AllocateEnv     []string
-	UnifiedResource string
+	// PodResourcesSocket is kubelet's PodResources API unix socket. Empty or
+	// absent disables pod/allocation metrics; it never blocks discovery.
+	PodResourcesSocket string
+	Period             time.Duration
+	AllocateEnv        []string
+	UnifiedResource    string
 	// ResourceMode is "native" (default) or "unified". It decides which names the
 	// node advertises; a card is advertised under exactly one of them.
 	ResourceMode string
@@ -57,23 +60,30 @@ type Config struct {
 	VendorDriverModes map[string]string
 	// DriverMode is "validate" (default) or "managed". managed is accepted by the
 	// flag parser only to produce a clear refusal (ADR-0005).
-	DriverMode      string
-	WriteProfile    bool
-	WriteTopology   bool
-	WriteLabels     bool
+	DriverMode    string
+	WriteProfile  bool
+	WriteTopology bool
+	WriteLabels   bool
+	// PatchCondition makes this process the single writer of the
+	// AcceleratorReady node condition. It requires nodes/status update and is
+	// enabled only on the accelerator-node role; the labeler runs on every node
+	// but must not contend for the same status subresource (and has no RBAC for
+	// it), which is how the condition silently never updated in the old build.
+	PatchCondition  bool
 	RunDevicePlugin bool
 }
 
 // DefaultConfig returns production defaults.
 func DefaultConfig() Config {
 	return Config{
-		DevicePluginDir: "/var/lib/kubelet/device-plugins",
-		DevRoot:         "/dev",
-		SysRoot:         "/sys",
-		ProcRoot:        "/proc",
-		MetricsAddr:     ":9403",
-		Period:          15 * time.Second,
-		UnifiedResource: resource.Unified,
+		DevicePluginDir:    "/var/lib/kubelet/device-plugins",
+		DevRoot:            "/dev",
+		SysRoot:            "/sys",
+		ProcRoot:           "/proc",
+		MetricsAddr:        ":9403",
+		PodResourcesSocket: "/var/lib/kubelet/pod-resources/kubelet.sock",
+		Period:             15 * time.Second,
+		UnifiedResource:    resource.Unified,
 		// native is the default: the resource name is what carries vendor (and
 		// often SKU) semantics, and a service pinned to nvidia.com/gpu must not
 		// silently land on a PPU.
@@ -81,6 +91,7 @@ func DefaultConfig() Config {
 		WriteProfile:    true,
 		WriteTopology:   true,
 		WriteLabels:     true,
+		PatchCondition:  true,
 		RunDevicePlugin: true,
 	}
 }
@@ -356,11 +367,33 @@ func (a *Agent) publish(ctx context.Context, snap *discovery.Snapshot, states []
 		}
 	}
 
+	vendorLabels := map[string]string{}
+	driverVersion := ""
+	for _, st := range states {
+		if !st.Ready {
+			continue
+		}
+		if v, ok := vendors.Get(st.ID); ok {
+			for k, val := range v.Labels(st.Devices) {
+				if k != "" && val != "" {
+					vendorLabels[k] = val
+				}
+			}
+		}
+		if driverVersion == "" && st.Driver.Version != "" {
+			driverVersion = st.Driver.Version
+		}
+	}
+	if driverVersion != "" {
+		vendorLabels["accelerator.com/driver-version"] = driverVersion
+	}
+
 	in := labeler.Input{
-		Devices:     devices,
-		PCI:         snap.PCI,
-		Detected:    detected,
-		VendorReady: vendorReady,
+		Devices:      devices,
+		PCI:          snap.PCI,
+		Detected:     detected,
+		VendorReady:  vendorReady,
+		VendorLabels: vendorLabels,
 	}
 
 	if a.pat != nil && a.cfg.WriteLabels {
@@ -373,11 +406,21 @@ func (a *Agent) publish(ctx context.Context, snap *discovery.Snapshot, states []
 	if err != nil {
 		klog.V(4).Infof("collect metrics: %v", err)
 	}
+	var allocations map[string]metrics.PodRef
+	if a.cfg.MetricsAddr != "" {
+		if m, err := listPodResources(ctx, a.cfg.PodResourcesSocket); err != nil {
+			klog.V(3).Infof("pod resources: %v", err)
+		} else {
+			allocations = m
+		}
+	}
 	a.exp.Set(metrics.Snapshot{
 		Devices:     devices,
 		Metrics:     collected,
 		VendorReady: vendorReady,
 		VendorError: vendorErr,
+		NodeName:    a.cfg.NodeName,
+		Allocations: allocations,
 	})
 
 	if a.k8s != nil && a.cfg.WriteTopology {
@@ -404,7 +447,7 @@ func (a *Agent) publish(ctx context.Context, snap *discovery.Snapshot, states []
 }
 
 func (a *Agent) patchCondition(ctx context.Context, states []VendorState, devices []vendors.Device) {
-	if a.k8s == nil {
+	if a.k8s == nil || !a.cfg.PatchCondition {
 		return
 	}
 

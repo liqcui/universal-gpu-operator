@@ -9,11 +9,11 @@
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
-  name: acceleratornodeprofiles.accelerator.example.com
+  name: acceleratornodeprofiles.accelerator.ugo.ai
   labels:
     app.kubernetes.io/part-of: universal-gpu-operator
 spec:
-  group: accelerator.example.com
+  group: accelerator.ugo.ai
   scope: Cluster
   names:
     plural: acceleratornodeprofiles
@@ -34,7 +34,7 @@ spec:
           jsonPath: .status.vendors[*].id
         - name: Devices
           type: integer
-          jsonPath: .status.vendors[*].devices
+          jsonPath: .status.devices
         - name: Age
           type: date
           jsonPath: .metadata.creationTimestamp
@@ -70,6 +70,10 @@ spec:
                 lastUpdated:
                   type: string
                   format: date-time
+                devices:
+                  type: integer
+                  format: int32
+                  description: Total device count across vendors, for `kubectl get anp`.
                 warnings:
                   type: array
                   description: Non-fatal discovery problems, e.g. an unreadable procfs entry.

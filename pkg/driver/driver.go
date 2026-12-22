@@ -21,6 +21,13 @@ import (
 type Inspector struct {
 	// Modules that must all be loaded. Order is preserved in the status output.
 	Modules []string
+	// OptionalModules are reported but do not block readiness when absent.
+	//
+	// Two real cases: amdkfd is built into kernels that ship ROCm, and
+	// alixpu_peermem is absent on PPU nodes that do not enable peer memory.
+	// Requiring either as a module marks a healthy node NotReady and removes all
+	// of its capacity — the failure this field exists to prevent.
+	OptionalModules []string
 	// VersionModule is the module whose /sys/module/<m>/version is the driver
 	// version. Empty means "no version check".
 	VersionModule string
@@ -44,6 +51,10 @@ func (i Inspector) Validate(_ context.Context, in vendors.ValidateInput) (vendor
 		if !in.Discovery.HasModule(m) {
 			info.MissingModules = append(info.MissingModules, m)
 		}
+	}
+	for _, m := range i.OptionalModules {
+		v := in.Discovery.ModuleVersion(m)
+		info.Modules[m] = v
 	}
 
 	if i.VersionModule != "" {

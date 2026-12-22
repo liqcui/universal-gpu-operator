@@ -53,16 +53,16 @@ metadata:
   labels:
     app.kubernetes.io/part-of: universal-gpu-operator
 rules:
-  - apiGroups: ["accelerator.example.com"]
+  - apiGroups: ["accelerator.ugo.ai"]
     resources: ["acceleratorclusterpolicies"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  - apiGroups: ["accelerator.example.com"]
+  - apiGroups: ["accelerator.ugo.ai"]
     resources: ["acceleratorclusterpolicies/status"]
     verbs: ["get", "update", "patch"]
     # Profiles are read-only for the control plane: the agent owns the content,
     # the controller aggregates it. Granting write would create two writers for
     # one status subresource and endless conflict retries.
-  - apiGroups: ["accelerator.example.com"]
+  - apiGroups: ["accelerator.ugo.ai"]
     resources: ["acceleratornodeprofiles"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["apps"]
@@ -121,14 +121,17 @@ rules:
     verbs: ["get", "list", "watch", "patch"]
   - apiGroups: [""]
     resources: ["nodes/status"]
-    verbs: ["get", "patch"]
-  - apiGroups: ["accelerator.example.com"]
+    # update is required by labeler.PatchCondition (Get + UpdateStatus). The old
+    # grant had only patch, so every condition write was Forbidden and logged at
+    # V(3) — the AcceleratorReady condition never appeared on any node.
+    verbs: ["get", "patch", "update"]
+  - apiGroups: ["accelerator.ugo.ai"]
     resources: ["acceleratornodeprofiles"]
     verbs: ["get", "list", "watch", "create"]
-  - apiGroups: ["accelerator.example.com"]
+  - apiGroups: ["accelerator.ugo.ai"]
     resources: ["acceleratornodeprofiles/status"]
     verbs: ["get", "patch", "update"]
-  - apiGroups: ["accelerator.example.com"]
+  - apiGroups: ["accelerator.ugo.ai"]
     resources: ["acceleratorclusterpolicies"]
     verbs: ["get", "list", "watch"]
   - apiGroups: [""]
@@ -151,8 +154,8 @@ subjects:
     namespace: accelerator-system
 ---
 # The labeler runs on every node including nodes with no accelerator, so it must
-# not be able to read profiles cluster-wide: it has no reason to know what other
-# nodes contain.
+# not be able to read profiles or policies cluster-wide: it has no reason to know
+# what other nodes contain. It writes node labels and nothing else.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -163,9 +166,6 @@ rules:
   - apiGroups: [""]
     resources: ["nodes"]
     verbs: ["get", "list", "watch", "patch"]
-  - apiGroups: ["accelerator.example.com"]
-    resources: ["acceleratorclusterpolicies"]
-    verbs: ["get", "list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -189,7 +189,7 @@ metadata:
   labels:
     app.kubernetes.io/part-of: universal-gpu-operator
 rules:
-  - apiGroups: ["accelerator.example.com"]
+  - apiGroups: ["accelerator.ugo.ai"]
     resources: ["acceleratorclusterpolicies"]
     verbs: ["get", "list", "watch"]
 ---

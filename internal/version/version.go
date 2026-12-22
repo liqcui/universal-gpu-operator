@@ -5,7 +5,7 @@ import "fmt"
 
 var (
 	// Version is the semantic version.
-	Version = "v0.1.0"
+	Version = "v0.2"
 	// Commit is the git SHA.
 	Commit = "unknown"
 	// BuildDate is the build timestamp.

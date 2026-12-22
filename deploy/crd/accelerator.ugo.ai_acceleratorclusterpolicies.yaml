@@ -15,11 +15,11 @@
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
-  name: acceleratorclusterpolicies.accelerator.example.com
+  name: acceleratorclusterpolicies.accelerator.ugo.ai
   labels:
     app.kubernetes.io/part-of: universal-gpu-operator
 spec:
-  group: accelerator.example.com
+  group: accelerator.ugo.ai
   scope: Cluster
   names:
     plural: acceleratorclusterpolicies
@@ -185,6 +185,13 @@ spec:
                         type: object
                         additionalProperties:
                           type: string
+                      privileged:
+                        type: boolean
+                        description: >-
+                          Allows the container to open host device nodes. Needed
+                          only for vendor SMI telemetry (ppu-smi opens
+                          /dev/alixpu); allocation and the device plugin itself
+                          do not require it. Default false.
                 vendors:
                   type: object
                   description: >-

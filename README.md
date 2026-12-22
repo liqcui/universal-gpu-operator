@@ -1,10 +1,10 @@
 # Universal GPU Operator（统一异构加速器 Operator）
 
-一个 Go 编写的 Kubernetes Operator，用**同一套控制面**纳管 NVIDIA、AMD、华为昇腾、平头哥 PPU、沐曦等加速卡，对外只暴露一个扩展资源 `accelerator.com/gpu`。厂商差异被收敛进 `pkg/vendors` 的适配器契约里，核心调度、资源上报、标签、指标、拓扑代码**不含任何厂商 if 分支**。
+一个 Go 编写的 Kubernetes Operator，用**同一套控制面**纳管 NVIDIA、AMD、华为昇腾、平头哥 PPU、沐曦等加速卡。**默认按各厂商原生资源名上报**（`nvidia.com/gpu`、`amd.com/gpu`、`alibabacloud.com/ppu`…），业务清单保持厂商语义；可选 `spec.compatibility.mode: unified` 只报聚合名 `accelerator.com/gpu`。厂商差异被收敛进 `pkg/vendors` 的适配器契约里，核心调度、资源上报、标签、指标、拓扑代码**不含任何厂商 if 分支**。
 
 **对标**：[NVIDIA/gpu-operator](https://github.com/NVIDIA/gpu-operator)、[rocm/gpu-operator](https://github.com/rocm/gpu-operator)、[liqcui/t-head-ppu-device-plugin](https://github.com/liqcui/t-head-ppu-device-plugin)。参考本地 `accelerator-platform-v8` 的分层与 Vendor Registry 思路，但**去掉了多租户与 WebUI**：这两个需求会把工程重心从"把卡管好"拉到"把平台做成产品"，与本工程目标不同（见 [ADR-0002](docs/decisions/0002-no-multitenancy-no-webui.md)）。
 
-**当前优先级**：平头哥 PPU 为第一优先实现（`pkg/vendors/theader` 最完整），其余厂商适配器是同一契约下的可编译实现，硬件侧验证程度不同，见 [§6 成熟度矩阵](#6-厂商适配器成熟度)。
+**当前优先级**：平头哥 PPU 与 AMD 已在 cluster-c 完成**实机端到端验证**（2026-12-21：资源发现、Pod 分配、指标、标签、Profile 全部通过，见 [验证报告](docs/review/2026-12-21-cluster-c-validation.md)）。其余厂商适配器是同一契约下的可编译实现，硬件侧验证程度不同，见 [§6 成熟度矩阵](#6-厂商适配器成熟度)。
 
 ---
 
@@ -140,8 +140,16 @@ webhook / agent / extender 从注册表读取。接新卡不需要改核心代�
 | `accelerator.com/memory` | `80GB` | 单卡显存 |
 | `accelerator.com/mixed` | `true`/`false` | 同节点多厂商；**恒写**，否则拆掉一张卡后 `mixed=true` 会永久残留 |
 | `accelerator.com/partition` | `none`/`mig`/`sliced` | 分区模式 |
+| `accelerator.com/driver-version` | `7.2.3.31700000` / `2.3.1-r684ce…` | 主厂商驱动版本 |
 
 **每个节点、每个周期都返回同一组键**：JSON merge patch 只改动它显式命名的键，"不再成立"必须写成 `false`/`""`，不能靠省略。省略就是残留。
+
+**厂商生态标签**由各适配器的 `Labels()` 追加并与统一标签同轮写入（值走同一套标签值脱敏规则）：
+
+| 厂商 | 标签 |
+|---|---|
+| AMD | `amd.com/gpu.{product-name,device-id,vram,driver-version,family,cu-count,simd-count}`、`beta.amd.com/gpu.*` 镜像、`feature.node.kubernetes.io/amd-gpu=true`（与官方 ROCm node-labeller 对齐；产品名用内嵌 libdrm `amdgpu.ids`） |
+| 平头哥 | `thead.com/ppu.present=true`、`board-type=ZW-M890P`（装机器/官方约定）；`ppu.alibabacloud.com/{device,vendor}` 与 `ppu.alibabacloud.com/gpu.{installed,count,product,board,family,memory,mode,ready,driver.major,driver.minor,driver.patch}`（参考 `t-head-gpu-operator`）；`ppu.example.com/{vendor,model,memory,driver-version}` 兼容镜像 |
 
 厂商自有标签由适配器 `Labels()` 追加，保留原有语义（如 `nvidia.com/mig.config`），但**不作为统一契约的一部分**。
 
@@ -164,7 +172,7 @@ webhook / agent / extender 从注册表读取。接新卡不需要改核心代�
 
 `runtime` 组件是本工程与"每家 operator 各自实现"最本质的差异：它按节点上检测到的厂商**动态决定**是否部署 toolkit，而不是按集群级开关。混合集群里，NVIDIA 节点需要 toolkit、平头哥节点不需要，同一份策略必须同时成立。
 
-组件级覆盖（`spec.components.<name>.{image,version,args,env}`）在渲染时生效：DaemonSet/Job 的镜像、参数、环境变量都取自策略，而不是写死在代码里。
+组件级覆盖（`spec.components.<name>.{image,version,args,env,privileged}`）在渲染时生效：DaemonSet/Job 的镜像、参数、环境变量都取自策略，而不是写死在代码里。`privileged` 默认 false，只有需要执行厂商 SMI（平头哥 `ppu-smi` 打开 `/dev/alixpu`）采集指标/标签时才显式开启；纯分配路径不需要它。
 
 ---
 
@@ -192,9 +200,9 @@ kubectl apply -f deploy/samples/smoke-test.yaml
 kubectl -n accelerator-system logs smoke-accelerator
 ```
 
-已经有一份 `nvidia.com/gpu` 的历史清单时不必改它：webhook 会把它改写成
-`accelerator.com/gpu`（按 max 合并，不是相加），并打上
-`accelerator.com/rewritten` 注解说明改过什么。
+已经有一份 `nvidia.com/gpu` 的历史清单时通常不必改它：默认 native 模式本来就按原生名上报。
+只有切到 `mode: unified` 并显式 `rewriteAliases: true` 时，webhook 才会把原生名改写成
+`accelerator.com/gpu`（按 max 合并，不是相加），并打上 `accelerator.com/rewritten` 注解。
 
 ---
 
@@ -204,9 +212,9 @@ kubectl -n accelerator-system logs smoke-accelerator
 
 | 厂商 | PCI 匹配 | 设备枚举 | 驱动校验 | 运行时 | 指标 | 验证程度 |
 |---|---|---|---|---|---|---|
-| 平头哥 T-Head | `1ded` / class `0302` ✅ | `/proc/driver/alixpu` + `/dev/alixpu_ppu*` + Rdev 校验 ✅ | 三模块 + 版本 ✅ | 无 hook（正确） | `ppu-smi` CSV | **主实现**，逻辑与 `t-head-gpu-operator` 一致，仍需真机 |
+| 平头哥 T-Head | `1ded` / class `0302` ✅ | `/proc/driver/alixpu` + `/dev/alixpu_ppu*` + dev_t 校验 ✅ | `alipci`+`alixpu`（`alixpu_peermem` 可选）+ 版本 ✅ | 无 hook（正确） | `ppu-smi` CSV：内存/利用率/GPU+显存温度/功耗/时钟/PCIe/ECC/retired/XID，字段分组回退 + DCGM 兼容别名 | **cluster-c 实机验证**：8×M890P、`alibabacloud.com/ppu`=8、144GB 标签、指标 8/8、PodResources 分配、`thead.com/ppu.present`+`ppu.alibabacloud.com/gpu.*` 标签；SMI 需 privileged |
 | NVIDIA | `10de` ✅ | `/proc/driver/nvidia/gpus` + `/dev/nvidia*` ✅ | `nvidia` 模块 + 版本 | nvidia-container-toolkit | DCGM 字段名 | 结构完整，未在真机验证 |
-| AMD | `1002` ✅ | `/sys/class/drm/card*` + `/dev/kfd`、`/dev/dri/renderD*` ✅ | `amdgpu` 模块 | 无 hook | `amd_*` 通用指标 | 结构完整，未在真机验证 |
+| AMD | `1002` + class `03` ✅ | BDF→`/sys/bus/pci/devices/<bdf>/drm` 精确映射 + `/dev/kfd`、render 节点 ✅ | `amdgpu`（`amdkfd` 内建时可选） | 无 hook | sysfs + render 节点唤醒：VRAM/利用率/edge+junction+mem 温度/功耗/sclk+mclk + DCGM 兼容别名 | **cluster-c 实机验证**：8×W7900D、`amd.com/gpu`=8、48GB 与官方标签对齐（内嵌 `amdgpu.ids` 型号）、指标 8/8、PodResources 分配；BMC `card0` 不再被误当 GPU |
 | 昇腾 Ascend | `19e5` ✅ | `/dev/davinci*` + `/dev/davinci_manager` ✅ | `ascend` 驱动 + `npu-smi` | ascend-docker-runtime（必须） | `npu-smi` 解析（未实现） | 骨架，枚举与节点名靠约定 |
 | 沐曦 MetaX | **`0x9999` 为待确认占位** ⚠️ | `/dev/mxcd` + `/sys/class/drm` | `metax` 模块 | 无 hook | 未实现 | 骨架；**必须先用 `lspci -nn` 核对 vendor ID 再上生产**；占位 ID 不会被写进自动 NFR |
 | Intel | `8086` + class `03` ✅ | BDF→`/sys/bus/pci/devices/<bdf>/drm` 精确映射 ✅ | `i915` **或** `xe`（AnyOf）✅ | 无 hook（by-path 目录用 Mount 注入） | `intel_gpu_top` 需 CAP_PERFMON，本实现不采 | 结构完整 + fixture 测试；未在真机验证 |
@@ -239,30 +247,37 @@ deploy/
   rbac/                4 个 SA / 5 个 Role（控制面、agent、labeler、webhook）
   manager/             控制面 Deployment
   webhook/             Service + MutatingWebhookConfiguration
+  metrics/             ServiceMonitor（需 Prometheus Operator；可选，不随默认 kustomize 安装）
   nfd/                 NFD 前置说明与类白名单陷阱
   scheduler/           extender 启用方式与打分表
   samples/             默认策略、平头哥优先策略、冒烟测试 Pod
-docs/                  architecture/（7 篇）+ decisions/（6 篇 ADR）+ review/（评审报告）
+docs/                  architecture/（7 篇）+ decisions/（6 篇 ADR）
+  reference/           脱敏真机样本（amd-smi / ppu-smi）
+  review/              静态评审 + cluster-c 实机验证报告
 ```
 
-测试当前覆盖（13 个包、71 个测试函数）：
+测试当前覆盖（15 个测试包、101 个测试函数）：
 
 | 包 | 断言什么 |
 |---|---|
 | `pkg/vendors` | 注册表去重/排序、PCI 驱动检测不依赖驱动已加载、可分配过滤 |
 | `pkg/vendors/all` | **六家适配器都在册**、原生资源名唯一且不等于统一资源名、占位 ID 的厂商不产出 PCI 规则 |
-| `pkg/vendors/theader` | procfs 宽松解析、Rdev/后缀三态、共享控制节点拒绝、**设备节点必须按厂商命名过滤**（防把 `/dev/ttyN` 当卡）、指标不臆造 |
+| `pkg/vendors/theader` | procfs 宽松解析、Rdev/后缀三态、共享控制节点拒绝、**设备节点必须按厂商命名过滤**、SMI 字段分组回退、健康判定（volatile ECC/remap/XID）、官方/参考标签族 |
 | `pkg/vendors/metax` | 占位 ID 不认领任何已验证厂商的卡 |
 | `pkg/vendors/intel` | BDF→DRM 节点精确映射、未绑定驱动的卡报 Unknown 而非隐藏、8086 网卡不被误判成 GPU、两个 KMD 资源名 |
-| `pkg/labeler` | 全键恒返、`installed` vs `ready` 语义、残留键显式置空、坏驱动可见 |
-| `pkg/metrics` | 标签值只转义一次、ready 厂商仍有序列、别名单位/语义正确 |
+| `pkg/labeler` | 全键恒返、`installed` vs `ready` 语义、残留键显式置空、坏驱动可见、厂商标签合并与空格→下划线脱敏 |
+| `pkg/metrics` | 标签值只转义一次、ready 厂商仍有序列、别名单位/语义正确、DCGM 内存 MiB 派生、官方标签维度、PodResources 分配指标 |
 | `pkg/driver` | 版本比较、`minVersion` 包装器、未知版本 ≠ 旧版本 |
 | `internal/scheduler` | 13 个打分用例 + **真实 kube-scheduler 线上报文**的解码/回包形状 + vendor/model 硬过滤与 fail-closed |
-| `pkg/agent` | 资源模式：native 一卡一名、unified 只报聚合名、未就绪厂商不报容量 |
+| `pkg/agent` | 资源模式：native 一卡一名、unified 只报聚合名、未就绪厂商不报容量、profile 数组不为 null、PodResources 映射 |
+| `pkg/vendors/amd` | BDF→DRM 精确映射（BMC card0 不被当成 GPU）、KFD 事实（CU/SIMD/GC family）、内嵌 `amdgpu.ids`、hwmon/唤醒遥测、render 缺失不算可分配 |
+| `internal/controller` | agent DaemonSet 不被自己的 driver/profile 状态反锁（首装引导不变式）、privileged 仅显式开启、hostPath 挂载 |
 | `internal/webhook` | max 合并、initContainer、别名覆盖、容忍度幂等 |
 
-**未覆盖**：controller 状态机（需要 envtest）、deviceplugin 的 gRPC 端点（需要伪 kubelet）、
-任何真机上的适配器行为。完整评审结论见 [评审与优化报告](docs/review/2026-12-15-optimization-review.md)。
+**未覆盖**：controller 状态机的 envtest、deviceplugin 的伪 kubelet 端到端、NVIDIA/昇腾/沐曦真机。
+AMD 与平头哥 PPU 已在 cluster-c 实机验证；完整证据见
+[cluster-c 验证报告](docs/review/2026-12-21-cluster-c-validation.md)，上一轮静态评审见
+[评审与优化报告](docs/review/2026-12-15-optimization-review.md)。
 
 ---
 
@@ -278,16 +293,30 @@ make offline-bundle  # 单 tar + sha256，适合离线转运
 ```
 
 **当前状态（如实说明）**：代码已用 Go 1.26.12 编译、vet、测试通过（`go.sum` 已提交，构建可复现）。
-上一版 README 在这里写的是"未编译、未测试"——那不只是免责声明，它掩盖了一个事实：
-**这个工程当时一行都编译不过**（`pkg/vendor` 是 Go 保留目录名）。修复过程与教训见
-[ADR-0006](docs/decisions/0006-pkg-vendors-layout.md)。
+版本 **v0.2**，镜像发布到 `harbor.isuanova.com/hybrid-gpu/{universal-gpu-operator,accelerator-agent}:v0.2`。
+
+2026-12-21/22 在 cluster-c 完成**真机验证 + 干净卸载/重装复测**：AMD W7900D ×8 与平头哥 M890P ×8
+同时被同一套控制面纳管，`amd.com/gpu` 与 `alibabacloud.com/ppu` 各报 8；冒烟 Pod 与分配测试 Pod
+都能申请到卡；标签同时提供统一 `accelerator.com/*` 与官方兼容
+`amd.com/gpu.*`/`beta.amd.com/gpu.*`、`thead.com/ppu.present`、`board-type`、
+`ppu.alibabacloud.com/gpu.*`；指标提供 `accelerator_*` 与 DCGM 兼容族（含 FB MiB 派生、
+`gpu`/`UUID`/`modelName`/`hostname` 标签）及基于 kubelet PodResources 的按 Pod 分配指标。
+
+这次验证修掉了 NFD class 位数、agent 首装自锁、PPU 字段名、可选内核模块、SMI 字段名、
+设备 cgroup、profile 数组 null、AMD DRM 映射、libdrm 表过旧等只在真机上暴露的问题，详见
+[验证报告](docs/review/2026-12-21-cluster-c-validation.md)。脱敏后的真机原始数据
+（`amd-smi`、`ppu-smi`、官方指标对比）见：
+[amd-smi 样本](docs/reference/amd-smi-w7900d-sanitized.txt)、
+[ppu-smi 样本](docs/reference/ppu-smi-m890p-sanitized.txt)。
 
 仍然**没有**验证过的部分，请当成"未验证"而不是"已完成"：
 
-1. 任何真机（PPU/NVIDIA/AMD/昇腾/沐曦）——适配器的 procfs/sysfs 解析只在 fixture 下跑过；
-2. controller 状态机与 device plugin 的 gRPC 端点（无 envtest、无伪 kubelet）；
+1. NVIDIA/昇腾/沐曦真机——适配器的 procfs/sysfs 解析只在 fixture 下跑过；
+2. controller 状态机的 envtest、device plugin 的伪 kubelet 端到端（真机链路已通，单元级仍未覆盖）；
 3. `make verify` 是在 Go 1.26 上跑的，而 Dockerfile 用 `golang:1.22`，镜像内需再跑一次；
-4. CRD 是手写的，`controller-gen` 的产出可能与它不一致，需在有工具链的机器上 diff 一次。
+4. `controller-gen` 的产出与手写 CRD 需在有工具链的机器上再 diff 一次；
+5. `harbor.isuanova.com/hybrid-gpu` 是私有项目，跨集群部署需要 imagePullSecret
+   （cluster-c 验证时使用集群内置 registry 规避该前提）。
 
 ---
 

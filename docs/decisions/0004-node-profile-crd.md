@@ -31,7 +31,7 @@
 ## 代价
 
 - 每节点一个 CR，1000 节点 = 1000 对象。etcd 压力可接受（Profile 约 2-5KB），但需要 TTL/裁剪：`status.devices` 上限 16 张卡，超出部分只记数量。
-- Agent 需要 CRD 写权限（`acceleratornodeprofiles` create/update/patch），比只 patch Node 略大。用 ResourceName 级 RBAC 限定到 `accelerator.example.com` 组。
+- Agent 需要 CRD 写权限（`acceleratornodeprofiles` create/update/patch），比只 patch Node 略大。用 ResourceName 级 RBAC 限定到 `accelerator.ugo.ai` 组。
 - Profile 写失败不影响数据面（见 0002 §8）。这一点必须保证，否则一个 CRD 的写入抖动会连带设备插件。
 
 ## 被否决

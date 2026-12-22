@@ -1,0 +1,57 @@
+# AMD + T-Head PPU on one control plane.
+#
+# This is the shape used for the cluster-c validation (2026-12-21): one node with
+# eight Radeon Pro W7900D (amdgpu, amd.com/gpu) and one node with eight Zhenwu
+# M890P (alipci/alixpu, alibabacloud.com/ppu). Both are advertised under their
+# ecosystem names, so a workload keeps the resource name it always used.
+#
+# The other four adapters are explicitly disabled: this cluster has no such
+# hardware, and leaving them enabled would generate PCI rules for vendors that
+# are not present (harmless, but it makes "why is this node labelled" harder).
+apiVersion: accelerator.ugo.ai/v1alpha1
+kind: AcceleratorClusterPolicy
+metadata:
+  name: cluster
+spec:
+  unifiedResource: accelerator.com/gpu
+
+  compatibility:
+    mode: native
+
+  driver:
+    mode: validate
+    minVersions:
+      # The /proc/driver/alixpu layout this adapter parses starts at 2.3.0.
+      theader: "2.3.0"
+
+  scheduling:
+    enabled: false
+
+  components:
+    validator:
+      # Blocking on a Job that requests a real card slows cold start; enable for
+      # one reconcile when you want the end-to-end check.
+      state: ignored
+    devicePlugin:
+      # ppu-smi opens /dev/alixpu from the agent container to read PPU memory,
+      # utilisation and temperature. A device cgroup denies that even with /dev
+      # mounted, so the metrics agent must be privileged. Allocation itself does
+      # not need this; disable it if PPU metrics are not required.
+      privileged: true
+    labeler:
+      # Same ppu-smi call fills accelerator.com/memory on PPU nodes.
+      privileged: true
+
+  vendors:
+    amd:
+      enabled: true
+    theader:
+      enabled: true
+    nvidia:
+      enabled: false
+    ascend:
+      enabled: false
+    metax:
+      enabled: false
+    intel:
+      enabled: false

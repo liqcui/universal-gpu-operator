@@ -3,7 +3,7 @@
 # One PPU node pool plus whatever NVIDIA/AMD cards happen to be in the same
 # cluster. The point of the exercise is that the PPU path is not a special case in
 # the code — it is the same eight components driven by the same policy object.
-apiVersion: accelerator.example.com/v1alpha1
+apiVersion: accelerator.ugo.ai/v1alpha1
 kind: AcceleratorClusterPolicy
 metadata:
   name: cluster

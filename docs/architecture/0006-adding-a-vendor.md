@@ -124,10 +124,13 @@ func (a *Adapter) PCIMatch() vendors.PCIMatch {
   - feature: pci.device
     matchExpressions:
       vendor: {op: In, value: ["1234"]}
-      class:  {op: In, value: ["030000", "030200", "038000"]}
+      class:  {op: In, value: ["0300", "0302", "0380"]}
 ```
 
-值**不带 `0x` 前缀**——这是 NFD 实际报告 `pci.device` 的格式（已对照 NFD 源码核实）。同时确认 NFD 的
+值**不带 `0x` 前缀**；class 是 NFD 的**四位** class+subclass 形式（丢掉 programming
+interface 字节）。2026-12-21 在 cluster-c 实机确认：NFD 写出的标签是
+`pci-0300_1002.present` / `pci-0302_1ded.present`，写成六位 `030000` 的规则**一条都不会匹配**
+（旧版本本工程正是这样，nodeFeature 一直 NotReady）。同时确认 NFD 的
 `deviceClassWhitelist` 包含 `03`：PPU 踩过的坑，所有 AI 加速卡都会踩。
 
 ## 第四步：能力矩阵与文档（如实填写）

@@ -5,7 +5,7 @@
 # (validate-only driver, no native resource names, extender off). A sample that
 # spelled out every field would look like documentation while actually being a
 # fork of the defaults, and the two drift apart silently.
-apiVersion: accelerator.example.com/v1alpha1
+apiVersion: accelerator.ugo.ai/v1alpha1
 kind: AcceleratorClusterPolicy
 metadata:
   # Cluster-scoped and singleton. A second object is accepted by the API server
@@ -17,8 +17,8 @@ spec:
   namespace: accelerator-system
 
   images:
-    agent: harbor.isuanova.com/suanova/accelerator-agent:v0.1.0
-    nodeLabeler: harbor.isuanova.com/suanova/accelerator-agent:v0.1.0
+    agent: harbor.isuanova.com/hybrid-gpu/accelerator-agent:v0.2
+    nodeLabeler: harbor.isuanova.com/hybrid-gpu/accelerator-agent:v0.2
     validator: busybox:1.36
 
   compatibility:

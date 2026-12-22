@@ -36,9 +36,9 @@ const RequeuePeriod = 30 * time.Second
 
 // PolicyReconciler reconciles AcceleratorClusterPolicy.
 //
-// +kubebuilder:rbac:groups=accelerator.example.com,resources=acceleratorclusterpolicies,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=accelerator.example.com,resources=acceleratorclusterpolicies/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=accelerator.example.com,resources=acceleratornodeprofiles,verbs=get;list;watch
+// +kubebuilder:rbac:groups=accelerator.ugo.ai,resources=acceleratorclusterpolicies,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=accelerator.ugo.ai,resources=acceleratorclusterpolicies/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=accelerator.ugo.ai,resources=acceleratornodeprofiles,verbs=get;list;watch
 // +kubebuilder:rbac:groups=apps,resources=daemonsets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=services;configmaps,verbs=get;list;watch;create;update;patch;delete

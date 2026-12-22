@@ -40,8 +40,8 @@ func main() {
 		probeAddr     = flag.String("health-probe-addr", ":8081", "health probe address")
 		leaderElect   = flag.Bool("leader-elect", true, "leader election")
 		defaultNS     = flag.String("namespace", "accelerator-system", "install namespace for components")
-		agentImage    = flag.String("agent-image", "harbor.isuanova.com/suanova/accelerator-agent:v0.1.0", "default agent image")
-		labelerImage  = flag.String("labeler-image", "harbor.isuanova.com/suanova/accelerator-agent:v0.1.0", "default labeler image")
+		agentImage    = flag.String("agent-image", "harbor.isuanova.com/hybrid-gpu/accelerator-agent:v0.2", "default agent image")
+		labelerImage  = flag.String("labeler-image", "harbor.isuanova.com/hybrid-gpu/accelerator-agent:v0.2", "default labeler image")
 		validatorImg  = flag.String("validator-image", "busybox:1.36", "default validator image")
 		enableWebhook = flag.Bool("enable-webhook", true, "serve the pod admission webhook")
 		extenderAddr  = flag.String("extender-addr", "", "optional scheduler extender listen address, e.g. :8888")
@@ -72,7 +72,7 @@ func main() {
 		Metrics:                metricsserver.Options{BindAddress: *metricsAddr},
 		HealthProbeBindAddress: *probeAddr,
 		LeaderElection:         *leaderElect,
-		LeaderElectionID:       "universal-gpu-operator.accelerator.example.com",
+		LeaderElectionID:       "universal-gpu-operator.accelerator.ugo.ai",
 		WebhookServer:          webhook.NewServer(webhook.Options{Port: 9443}),
 	})
 	if err != nil {

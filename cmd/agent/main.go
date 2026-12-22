@@ -45,6 +45,8 @@ func main() {
 	flag.StringVar(&cfg.ProcRoot, "proc-root", cfg.ProcRoot, "host /proc")
 	flag.StringVar(&cfg.SDKPath, "sdk-path", "", "vendor SDK root (e.g. /usr/local/PPU_SDK) enabling ppu-smi metrics; empty disables")
 	flag.StringVar(&cfg.MetricsAddr, "metrics-addr", cfg.MetricsAddr, "listen address for /metrics; empty disables")
+	flag.StringVar(&cfg.PodResourcesSocket, "pod-resources-socket", cfg.PodResourcesSocket,
+		"kubelet PodResources API socket for pod/allocation metrics; empty disables")
 	flag.DurationVar(&cfg.Period, "period", cfg.Period, "discovery interval")
 	flag.StringVar(&cfg.ResourceMode, "resource-mode", cfg.ResourceMode,
 		"native (default): advertise each vendor's own resource name | unified: advertise only the unified one")
@@ -81,12 +83,23 @@ func main() {
 
 	switch *role {
 	case "labeler":
+		// The labeler owns node labels on every node, and nothing else. It must
+		// not write the profile or the node condition: it runs without the
+		// policy-derived flags below in older builds, and two writers for one
+		// status subresource produce conflicts rather than updates.
 		cfg.RunDevicePlugin = false
 		cfg.WriteTopology = false
 		cfg.MetricsAddr = ""
-		cfg.WriteProfile = true
+		cfg.WriteProfile = false
+		cfg.WriteLabels = true
+		cfg.PatchCondition = false
 	case "agent":
+		// On accelerator nodes the agent is the single writer of the profile and
+		// the AcceleratorReady condition; labels belong to the labeler.
 		cfg.RunDevicePlugin = true
+		cfg.WriteLabels = false
+		cfg.WriteProfile = true
+		cfg.PatchCondition = true
 	default:
 		klog.Errorf("unknown --role %q (want agent|labeler)", *role)
 		os.Exit(2)

@@ -75,3 +75,62 @@ func TestRenderIsStableForEmptySnapshot(t *testing.T) {
 		t.Fatalf("no devices means no health series:\n%s", body)
 	}
 }
+
+func TestRenderDCGMCompatibilityFamilies(t *testing.T) {
+	const mib = 1024 * 1024
+	e := New()
+	e.Set(Snapshot{
+		NodeName: "node-a",
+		Devices: []vendors.Device{{
+			Vendor: vendors.AMD, UUID: "u0", Index: 0, Model: "AMD Radeon Pro W7900D",
+			MemoryMiB: 49136, Health: vendors.HealthHealthy,
+		}},
+		Metrics: []vendors.Metric{
+			{Name: "accelerator_memory_total_bytes", Value: 49136 * mib, Labels: map[string]string{"device": "0", "uuid": "u0", "model": "AMD Radeon Pro W7900D"}},
+			{Name: "accelerator_memory_used_bytes", Value: 25 * mib, Labels: map[string]string{"device": "0", "uuid": "u0", "model": "AMD Radeon Pro W7900D"}},
+			{Name: "accelerator_utilization_percent", Value: 14, Labels: map[string]string{"device": "0", "uuid": "u0", "model": "AMD Radeon Pro W7900D"}},
+			{Name: "accelerator_power_watts", Value: 52.5, Labels: map[string]string{"device": "0", "uuid": "u0", "model": "AMD Radeon Pro W7900D"}},
+		},
+	})
+	body := render(e.snap)
+
+	for _, want := range []string{
+		`DCGM_FI_DEV_FB_TOTAL{UUID="u0",device="0",gpu="0",hostname="node-a",model="AMD Radeon Pro W7900D",modelName="AMD Radeon Pro W7900D",uuid="u0"} 49136`,
+		`DCGM_CUSTOM_DEV_FB_TOTAL{UUID="u0",device="0",gpu="0",hostname="node-a",model="AMD Radeon Pro W7900D",modelName="AMD Radeon Pro W7900D",uuid="u0"} 49136`,
+		`DCGM_FI_DEV_FB_USED{UUID="u0",device="0",gpu="0",hostname="node-a",model="AMD Radeon Pro W7900D",modelName="AMD Radeon Pro W7900D",uuid="u0"} 25`,
+		`DCGM_FI_DEV_FB_FREE{UUID="u0",device="0",gpu="0",hostname="node-a",model="AMD Radeon Pro W7900D",modelName="AMD Radeon Pro W7900D",uuid="u0"} 49111`,
+		`DCGM_FI_DEV_POWER_USAGE{UUID="u0",device="0",gpu="0",hostname="node-a",model="AMD Radeon Pro W7900D",modelName="AMD Radeon Pro W7900D",uuid="u0"} 52.5`,
+		`DCGM_FI_DEV_COUNT{hostname="node-a"} 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing %s\nbody:\n%s", want, body)
+		}
+	}
+}
+
+func TestRenderAllocationMetrics(t *testing.T) {
+	e := New()
+	e.Set(Snapshot{
+		NodeName: "node-a",
+		Devices: []vendors.Device{
+			{Vendor: vendors.AMD, UUID: "u0", Index: 0, Model: "gfx", Health: vendors.HealthHealthy},
+			{Vendor: vendors.AMD, UUID: "u1", Index: 1, Model: "gfx", Health: vendors.HealthHealthy},
+		},
+		Allocations: map[string]PodRef{
+			"amd:u0": {Namespace: "default", Pod: "trainer", Container: "app"},
+		},
+	})
+	body := render(e.snap)
+	for _, want := range []string{
+		"accelerator_allocated_devices 1",
+		"accelerator_free_devices 1",
+		`accelerator_device_allocated{container="app",device="0",model="gfx",namespace="default",pod="trainer",uuid="u0",vendor="amd"} 1`,
+		`accelerator_device_allocated{container="",device="1",model="gfx",namespace="",pod="",uuid="u1",vendor="amd"} 0`,
+		`allocated_num_devices{hostname="node-a"} 1`,
+		`num_devices{hostname="node-a"} 2`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing %s\nbody:\n%s", want, body)
+		}
+	}
+}

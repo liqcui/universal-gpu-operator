@@ -1,0 +1,28 @@
+# Scrape the operator's unified metrics Service with Prometheus Operator.
+#
+# This is deliberately a separate manifest, not part of the manager's rendered
+# components: it requires the monitoring.coreos.com CRDs, and a cluster without
+# the Prometheus Operator must still be able to install the accelerator operator.
+# Apply it only where those CRDs exist.
+#
+# The agent pods also carry prometheus.io/scrape annotations for annotation-based
+# scrape configs, but kube-prometheus-stack does not read those by default — this
+# ServiceMonitor is what actually makes the series appear in Prometheus/Grafana.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: accelerator-metrics
+  namespace: accelerator-system
+  labels:
+    app.kubernetes.io/part-of: universal-gpu-operator
+spec:
+  namespaceSelector:
+    matchNames:
+      - accelerator-system
+  selector:
+    matchLabels:
+      app: accelerator-metrics
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s

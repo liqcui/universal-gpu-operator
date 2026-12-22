@@ -15,11 +15,17 @@ nodeFeature ──► driver ──► runtime ──► devicePlugin ──► 
 | `nodeFeature` | — | 让节点能被后续组件选中（PCI 标签） |
 | `driver` | nodeFeature | 驱动校验通过 → `accelerator.com/ready=true` |
 | `runtime` | driver | 仅当**节点上**存在需要 hook 的厂商时才真正产生对象 |
-| `devicePlugin` | driver, runtime | 上报资源 |
+| `devicePlugin` | **nodeFeature**（不是 driver/runtime） | 上报资源；agent 自己校验驱动并写 Profile |
 | `labeler` | — | 全节点写 `installed`（含 false），不能被 driver 阻塞 |
 | `topology` | devicePlugin | 需要设备枚举结果 |
 | `metrics` | devicePlugin | 需要设备枚举结果 |
 | `validator` | devicePlugin, labeler | 真起 Pod 验证 |
+
+> **引导不变式（2026-12-21 cluster-c）**：`driver`/`runtime` 的状态由 agent 写出的
+> `AcceleratorNodeProfile` 汇总而来。若 `devicePlugin` 依赖它们，首次安装就会死锁：
+> 没有 agent → 没有 profile → driver NotReady → agent 永不渲染。因此 devicePlugin 只依赖
+> `nodeFeature`；agent 启动后先校验驱动，校验失败就不上报可分配设备。`internal/controller`
+> 的测试固定了这条依赖。
 
 `runtime` 的特殊性：它是一个组件，但在**某些节点上产生零对象**。这不是"未启用"，而是"本节点不需要"。所以它的状态必须按节点视角解释：
 

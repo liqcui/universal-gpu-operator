@@ -60,6 +60,9 @@ type DaemonSetOpts struct {
 	Ports          []corev1.ContainerPort
 	Annotations    map[string]string
 	ServiceAccount string
+	// Privileged lets the container open host devices (vendor SMI telemetry).
+	// It is opt-in per component because allocation never needs it.
+	Privileged bool
 }
 
 // BuildDaemonSet assembles a DaemonSet with the operator's house security style.
@@ -107,6 +110,21 @@ func BuildDaemonSet(opts DaemonSetOpts) *appsv1.DaemonSet {
 	}
 	maxUnavailable := intstr.FromInt32(1)
 
+	securityContext := &corev1.SecurityContext{
+		AllowPrivilegeEscalation: boolPtr(false),
+		ReadOnlyRootFilesystem:   boolPtr(true),
+		Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+	}
+	if opts.Privileged {
+		// Privileged overrides the capability drop; keeping the three together
+		// would claim a restriction that is not in effect. readOnlyRootFilesystem
+		// stays: ppu-smi only needs to read devices.
+		securityContext = &corev1.SecurityContext{
+			Privileged:             boolPtr(true),
+			ReadOnlyRootFilesystem: boolPtr(true),
+		}
+	}
+
 	return &appsv1.DaemonSet{
 		TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "DaemonSet"},
 		ObjectMeta: metav1.ObjectMeta{
@@ -137,11 +155,7 @@ func BuildDaemonSet(opts DaemonSetOpts) *appsv1.DaemonSet {
 						Env:             env,
 						Ports:           opts.Ports,
 						VolumeMounts:    mounts,
-						SecurityContext: &corev1.SecurityContext{
-							AllowPrivilegeEscalation: boolPtr(false),
-							ReadOnlyRootFilesystem:   boolPtr(true),
-							Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
-						},
+						SecurityContext: securityContext,
 					}},
 					Volumes: volumes,
 				},

@@ -92,6 +92,39 @@ func TestMinVersionWrapper(t *testing.T) {
 
 // The generic inspector is what every adapter uses. An empty version attribute
 // (module built into the kernel) must not be reported as "older than required".
+// An optional module that is absent must not remove a node's capacity. This is the
+// amdkfd-on-a-builtin-kernel and alixpu_peermem-on-a-no-peer-memory-node case.
+func TestInspectorOptionalModulesDoNotBlockReadiness(t *testing.T) {
+	in := vendors.ValidateInput{Discovery: &discovery.Snapshot{Modules: map[string]discovery.Module{
+		"amdgpu": {Name: "amdgpu", Loaded: true, Version: "7.2.3.31700000"},
+	}}}
+
+	info, err := Inspector{
+		Modules:         []string{"amdgpu"},
+		OptionalModules: []string{"amdkfd"},
+		VersionModule:   "amdgpu",
+	}.Validate(context.Background(), in)
+	if err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	if !info.Ready {
+		t.Fatalf("a missing optional module must not fail the check: %+v", info)
+	}
+	if _, ok := info.Modules["amdkfd"]; !ok {
+		t.Error("the optional module should still be reported in the status")
+	}
+	if len(info.MissingModules) != 0 {
+		t.Errorf("optional modules must not appear in MissingModules: %v", info.MissingModules)
+	}
+
+	// A required module that is absent still fails: optionality is explicit.
+	info, _ = Inspector{Modules: []string{"alipci", "alixpu"}, OptionalModules: []string{"alixpu_peermem"}}.
+		Validate(context.Background(), in)
+	if info.Ready || len(info.MissingModules) != 2 {
+		t.Fatalf("want both required modules reported missing, got %+v", info)
+	}
+}
+
 func TestInspectorDistinguishesUnknownFromOld(t *testing.T) {
 	in := vendors.ValidateInput{Discovery: &discovery.Snapshot{Modules: map[string]discovery.Module{
 		"alixpu": {Name: "alixpu", Loaded: true},

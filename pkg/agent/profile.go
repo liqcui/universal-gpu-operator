@@ -20,7 +20,7 @@ import (
 
 // profileGVK identifies the AcceleratorNodeProfile CRD.
 var profileGVK = schema.GroupVersionResource{
-	Group:    "accelerator.example.com",
+	Group:    "accelerator.ugo.ai",
 	Version:  "v1alpha1",
 	Resource: "acceleratornodeprofiles",
 }
@@ -46,7 +46,7 @@ func (a *Agent) writeProfile(ctx context.Context, snap *discovery.Snapshot, stat
 	ri := dyn.Resource(profileGVK)
 
 	body := map[string]interface{}{
-		"apiVersion": "accelerator.example.com/v1alpha1",
+		"apiVersion": "accelerator.ugo.ai/v1alpha1",
 		"kind":       "AcceleratorNodeProfile",
 		"metadata": map[string]interface{}{
 			"name": a.cfg.NodeName,
@@ -74,7 +74,7 @@ func (a *Agent) writeProfile(ctx context.Context, snap *discovery.Snapshot, stat
 	status["observedGeneration"] = live.GetGeneration()
 
 	statusBody := map[string]interface{}{
-		"apiVersion": "accelerator.example.com/v1alpha1",
+		"apiVersion": "accelerator.ugo.ai/v1alpha1",
 		"kind":       "AcceleratorNodeProfile",
 		"metadata":   map[string]interface{}{"name": a.cfg.NodeName},
 		"status":     status,
@@ -92,8 +92,10 @@ func (a *Agent) writeProfile(ctx context.Context, snap *discovery.Snapshot, stat
 
 func (a *Agent) profileStatus(snap *discovery.Snapshot, states []VendorState) map[string]interface{} {
 	vendorList := make([]interface{}, 0, len(states))
+	totalDevices := int64(0)
 	for _, st := range states {
 		devList := make([]interface{}, 0, len(st.Devices))
+		totalDevices += int64(len(st.Devices))
 		for _, d := range st.Devices {
 			devList = append(devList, map[string]interface{}{
 				"uuid":         d.UUID,
@@ -128,10 +130,20 @@ func (a *Agent) profileStatus(snap *discovery.Snapshot, states []VendorState) ma
 		})
 	}
 
+	warnings := make([]interface{}, 0, len(snap.Warnings))
+	for _, w := range snap.Warnings {
+		warnings = append(warnings, w)
+	}
+
+	// Arrays must be non-nil: the CRD schema types `warnings` as an array, and
+	// encoding a nil []string as JSON null makes the whole status apply fail with
+	// `status.warnings: Invalid value: "null"`. This silently discarded every
+	// profile on cluster-c even though the cards were enumerated.
 	return map[string]interface{}{
 		"lastUpdated": metav1.Now().UTC().Format(time.RFC3339),
 		"vendors":     vendorList,
-		"warnings":    snap.Warnings,
+		"devices":     totalDevices,
+		"warnings":    warnings,
 	}
 }
 

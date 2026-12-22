@@ -36,6 +36,15 @@ type ComponentSpec struct {
 	Args []string `json:"args,omitempty"`
 	// +optional
 	Env map[string]string `json:"env,omitempty"`
+	// Privileged allows this component's container to open device nodes.
+	//
+	// It is OFF by default and exists for one concrete reason: vendor SMI tools
+	// (ppu-smi) open /dev/alixpu from userspace, and a device cgroup denies that
+	// even though the hostPath is mounted. Allocation itself never needs it —
+	// kubelet handles the injected devices. Enable it only when in-container
+	// telemetry for such a vendor is required.
+	// +optional
+	Privileged bool `json:"privileged,omitempty"`
 }
 
 // ImageSpec holds the default images.

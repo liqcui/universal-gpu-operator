@@ -190,8 +190,8 @@ func TestPCIMatchUsesDisplayClasses(t *testing.T) {
 		t.Fatal("classes must be explicit so the generated rule cannot match a NIC")
 	}
 	for _, c := range m.Classes {
-		if len(c) != 6 {
-			t.Errorf("class %q must be a full 6-digit code (NFD reports it that way)", c)
+		if len(c) != 4 {
+			t.Errorf("class %q must be NFD's 4-digit class+subclass form", c)
 		}
 	}
 }

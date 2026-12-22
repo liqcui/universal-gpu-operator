@@ -130,3 +130,58 @@ func TestPatchBodyNullsDroppedKeys(t *testing.T) {
 		t.Fatalf("want the surviving key preserved, got %#v", body)
 	}
 }
+
+// A 48 GiB Radeon Pro reports 49136 MiB in sysfs (usable VRAM after carve-outs).
+// Truncating to 47GB would make a datasheet-derived nodeSelector never match.
+func TestMemoryLabelRoundsUpToTheDatasheetSize(t *testing.T) {
+	devices := []vendors.Device{
+		{Vendor: vendors.AMD, UUID: "a", Health: vendors.HealthHealthy, Model: "gfx-744b", MemoryMiB: 49136},
+		{Vendor: vendors.AMD, UUID: "b", Health: vendors.HealthHealthy, Model: "gfx-744b", MemoryMiB: 49136},
+	}
+	got := Compute(Input{
+		Devices:     devices,
+		Detected:    []vendors.ID{vendors.AMD},
+		VendorReady: map[vendors.ID]bool{vendors.AMD: true},
+	})
+	if got[resource.LabelMemory] != "48GB" {
+		t.Errorf("want memory=48GB, got %q", got[resource.LabelMemory])
+	}
+}
+
+// The official AMD labeller writes AMD_Radeon_Pro_W7900D for the same card.
+// Model/product labels must sanitize spaces the same way so nodeSelector written
+// against one operator works with the other.
+func TestSanitizeEncodesSpacesLikeOfficialAMDLabel(t *testing.T) {
+	if got := sanitize("AMD Radeon Pro W7900D"); got != "AMD_Radeon_Pro_W7900D" {
+		t.Errorf("want AMD_Radeon_Pro_W7900D, got %q", got)
+	}
+}
+
+// Adapter-provided ecosystem labels must land on the node with sanitized
+// values, so official nodeSelectors (amd.com/gpu.*, thead.com/ppu.present,
+// ppu.alibabacloud.com/gpu.*) keep working alongside accelerator.com/*.
+func TestVendorLabelsAreMergedAndSanitized(t *testing.T) {
+	got := Compute(Input{
+		Devices:     []vendors.Device{card(vendors.AMD, "a", 0, vendors.HealthHealthy)},
+		Detected:    []vendors.ID{vendors.AMD},
+		VendorReady: map[vendors.ID]bool{vendors.AMD: true},
+		VendorLabels: map[string]string{
+			"amd.com/gpu.product-name":           "AMD Radeon Pro W7900D",
+			"amd.com/gpu.cu-count":               "96",
+			"feature.node.kubernetes.io/amd-gpu": "true",
+			"empty.example/label":                "",
+		},
+	})
+	if got["amd.com/gpu.product-name"] != "AMD_Radeon_Pro_W7900D" {
+		t.Errorf("product-name not sanitized: %q", got["amd.com/gpu.product-name"])
+	}
+	if got["amd.com/gpu.cu-count"] != "96" || got["feature.node.kubernetes.io/amd-gpu"] != "true" {
+		t.Errorf("vendor labels missing: %v", got)
+	}
+	if _, ok := got["empty.example/label"]; ok {
+		t.Error("empty vendor label must be skipped")
+	}
+	if got[resource.LabelVendor] != string(vendors.AMD) {
+		t.Errorf("unified labels must still be present: %v", got)
+	}
+}

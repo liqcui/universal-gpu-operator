@@ -35,7 +35,7 @@ metadata:
   labels:
     app.kubernetes.io/part-of: universal-gpu-operator
 webhooks:
-  - name: pod.accelerator.example.com
+  - name: pod.accelerator.ugo.ai
     admissionReviewVersions: ["v1"]
     sideEffects: None
     # 10s is generous for one Get of a cluster-scoped object. A webhook that

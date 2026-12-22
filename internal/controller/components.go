@@ -119,8 +119,14 @@ func (r *PolicyReconciler) components() []comp {
 			status: r.statusRuntime,
 		},
 		{
-			name:   "devicePlugin",
-			deps:   []string{"driver", "runtime"},
+			name: "devicePlugin",
+			// Only nodeFeature gates the agent. driver/runtime readiness is
+			// REPORTED BY this DaemonSet (the agent validates the host and writes
+			// the profile), so depending on their status deadlocks the first
+			// install: no agent -> no profile -> driver NotReady -> agent never
+			// rendered. Cluster-c hit exactly that. The agent already refuses to
+			// advertise when validation fails, so starting it is safe.
+			deps:   []string{"nodeFeature"},
 			render: r.renderAgent,
 			status: func(ctx context.Context, p *v1alpha1.AcceleratorClusterPolicy, res resolved) (v1alpha1.ComponentStatus, error) {
 				return ObserveDaemonSet(ctx, r.Client, "accelerator-agent", res.namespace)
@@ -354,6 +360,11 @@ func (r *PolicyReconciler) renderAgent(ctx context.Context, p *v1alpha1.Accelera
 		"--metrics-addr=:9403",
 		"--unified-resource=" + res.unified,
 		"--resource-mode=" + res.resourceMode,
+		// Per-card telemetry comes from the vendor's own SMI where sysfs has no
+		// equivalent (PPU memory/utilisation). The binary is the HOST's, executed
+		// through the hostPath below; nothing is baked into the image. Vendors
+		// without an SMI (AMD) never execute it.
+		"--sdk-path=/usr/local/bin/ppu-smi",
 	}
 	args = append(args, res.args...)
 	image, args := res.withComponentOverrides("devicePlugin", res.agentImage, args)
@@ -362,13 +373,17 @@ func (r *PolicyReconciler) renderAgent(ctx context.Context, p *v1alpha1.Accelera
 		Name:      "accelerator-agent",
 		Namespace: res.namespace,
 		Image:     image,
-		Env:       envWithComponent(nil, res.componentSpec("devicePlugin")),
-		Args:      args,
+		Env: envWithComponent(map[string]string{
+			"PPU_SDK":         "/opt/PPU_SDK",
+			"LD_LIBRARY_PATH": "/opt/PPU_SDK/lib",
+		}, res.componentSpec("devicePlugin")),
+		Args: args,
 		// Only nodes with accelerator PCI functions. Everything downstream
 		// depends on this label; a missing NodeFeatureRule surfaces here as
 		// desired=0 rather than as a silent no-op.
 		NodeSelector: map[string]string{resource.LabelDevice: "true"},
 		Component:    "devicePlugin",
+		Privileged:   res.componentSpec("devicePlugin").Privileged,
 		HostPaths: []HostPath{
 			{Path: "/dev"},
 			{Path: "/var/lib/kubelet/device-plugins", Create: true},
@@ -379,6 +394,17 @@ func (r *PolicyReconciler) renderAgent(ctx context.Context, p *v1alpha1.Accelera
 			// starting on nodes that have no SDK — and "no SDK" must mean
 			// "no live metrics", not "no device plugin".
 			{Path: "/etc/accelerator", ReadOnly: true, Create: true},
+			// The T-Head ppu-smi binary and SDK live on the host. It is
+			// dynamically linked, so the agent image carries glibc; the binary
+			// itself is never baked in.
+			{Path: "/usr/local/bin", ReadOnly: true},
+			{Path: "/opt/PPU_SDK", ReadOnly: true, Create: true},
+			// libdrm's amdgpu.ids maps AMD PCI IDs to marketing names (same
+			// table the official node-labeller uses).
+			{Path: "/usr/share/libdrm", ReadOnly: true, Create: true},
+			// Kubelet's PodResources API: pod-level allocation metrics without
+			// cluster-wide pods list RBAC.
+			{Path: "/var/lib/kubelet/pod-resources", ReadOnly: true, Create: true},
 		},
 		Ports: []corev1.ContainerPort{{
 			Name:          "metrics",
@@ -399,26 +425,43 @@ func (r *PolicyReconciler) renderLabeler(ctx context.Context, p *v1alpha1.Accele
 		"--period=30s",
 		"--metrics-addr=",
 		"--unified-resource=" + res.unified,
+		// The labeler computes the memory label from the same enumeration as the
+		// agent. For PPU, memory is only available from ppu-smi, so the labeler
+		// needs the same host binary; without it accelerator.com/memory stays
+		// empty on every PPU node.
+		"--sdk-path=/usr/local/bin/ppu-smi",
 	}
+	// The labeler computes installed/ready/vendor from the same adapters, so it
+	// needs the same policy-derived filters as the agent. Without them it wrote
+	// labels for vendors a policy had disabled and ignored minVersions.
+	args = append(args, res.args...)
 	image, args := res.withComponentOverrides("labeler", res.labelerImage, args)
 
 	ds := BuildDaemonSet(DaemonSetOpts{
-		Name:           "accelerator-node-labeler",
-		Namespace:      res.namespace,
-		Image:          image,
-		Env:            envWithComponent(nil, res.componentSpec("labeler")),
+		Name:      "accelerator-node-labeler",
+		Namespace: res.namespace,
+		Image:     image,
+		Env: envWithComponent(map[string]string{
+			"PPU_SDK":         "/opt/PPU_SDK",
+			"LD_LIBRARY_PATH": "/opt/PPU_SDK/lib",
+		}, res.componentSpec("labeler")),
 		Args:           args,
 		Component:      "labeler",
 		ServiceAccount: LabelerServiceAccount,
+		Privileged:     res.componentSpec("labeler").Privileged,
 		// Every node, tainted or not: installed=false must exist everywhere.
 		Tolerations: []corev1.Toleration{{Operator: corev1.TolerationOpExists}},
 		HostPaths: []HostPath{
 			{Path: "/dev", ReadOnly: true},
 			{Path: "/sys", ReadOnly: true},
 			{Path: "/proc", ReadOnly: true},
-			// No /etc/accelerator here: the labeler reads PCI ids and /dev names.
-			// Mounting a DirectoryOrCreate path it never reads would create a
-			// directory on every node in the cluster for no reason.
+			// Same host SMI as the agent, for the PPU memory label. Creating the
+			// SDK directory on nodes without one is harmless: nothing reads it
+			// unless the PPU adapter enumerates.
+			{Path: "/usr/local/bin", ReadOnly: true},
+			{Path: "/opt/PPU_SDK", ReadOnly: true, Create: true},
+			// Product names for the model/product labels (AMD amdgpu.ids).
+			{Path: "/usr/share/libdrm", ReadOnly: true, Create: true},
 		},
 	})
 	return []client.Object{ds}, nil

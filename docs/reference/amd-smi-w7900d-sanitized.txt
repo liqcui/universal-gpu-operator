@@ -1,0 +1,372 @@
+# Sanitized real-hardware capture: AMD Radeon Pro W7900D (cluster-c node-amd-01)
+#
+# Source: sudo amd-smi version / amd-smi static --gpu 0 / amd-smi metric --gpu 0
+# Sanitization: ASIC_SERIAL -> <redacted-serial>; no IPs/usernames/passwords.
+# PCI BDF and device IDs are preserved because they are hardware topology, not
+# credentials. Values were captured 2026-12-21 on driver 7.2.3.31700000 /
+# AMDSMI 25.5.1 / ROCm 6.4.2.
+#
+AMDSMI Tool: 25.5.1+41065ee6 | AMDSMI Library version: 25.5.1 | ROCm version: 6.4.2 | amdgpu version: 7.2.3.31700000 | amd_hsmp version: N/A
+
+GPU: 0
+    ASIC:
+        MARKET_NAME: AMD Radeon PRO W7900D
+        VENDOR_ID: 0x1002
+        VENDOR_NAME: Advanced Micro Devices Inc. [AMD/ATI]
+        SUBVENDOR_ID: 0x1002
+        DEVICE_ID: 0x744b
+        SUBSYSTEM_ID: 0x0e0c
+        REV_ID: 0x00
+        ASIC_SERIAL: <redacted-serial>
+        OAM_ID: N/A
+        NUM_COMPUTE_UNITS: 96
+        TARGET_GRAPHICS_VERSION: gfx1100
+    BUS:
+        BDF: 0000:03:00.0
+        MAX_PCIE_WIDTH: 16
+        MAX_PCIE_SPEED: 16 GT/s
+        PCIE_INTERFACE_VERSION: Gen 4
+        SLOT_TYPE: CEM
+    VBIOS:
+        NAME: D70709 Navi31 XTW-C A0 GDDR6 48GB 2Slot
+        BUILD_DATE: 2025/09/02 04:45
+        PART_NUMBER: 113-D7070910-100
+        VERSION: 022.001.002.043.000001
+    LIMIT:
+        MAX_POWER: 241 W
+        MIN_POWER: 144 W
+        SOCKET_POWER: 241 W
+        SLOWDOWN_EDGE_TEMPERATURE: 100 °C
+        SLOWDOWN_HOTSPOT_TEMPERATURE: 110 °C
+        SLOWDOWN_VRAM_TEMPERATURE: 105 °C
+        SHUTDOWN_EDGE_TEMPERATURE: 105 °C
+        SHUTDOWN_HOTSPOT_TEMPERATURE: 115 °C
+        SHUTDOWN_VRAM_TEMPERATURE: 110 °C
+    DRIVER:
+        NAME: amdgpu
+        VERSION: 7.2.3.31700000
+    BOARD:
+        MODEL_NUMBER: N/A
+        PRODUCT_SERIAL: <redacted-serial>
+        FRU_ID: N/A
+        PRODUCT_NAME: Navi 31 [Radeon Pro W7900D]
+        MANUFACTURER_NAME: Advanced Micro Devices, Inc. [AMD/ATI]
+    RAS:
+        EEPROM_VERSION: 0x21000
+        PARITY_SCHEMA: ENABLED
+        SINGLE_BIT_SCHEMA: ENABLED
+        DOUBLE_BIT_SCHEMA: ENABLED
+        POISON_SCHEMA: DISABLED
+        ECC_BLOCK_STATE:
+            UMC: ENABLED
+            SDMA: DISABLED
+            GFX: DISABLED
+            MMHUB: DISABLED
+            ATHUB: DISABLED
+            PCIE_BIF: DISABLED
+            HDP: DISABLED
+            XGMI_WAFL: DISABLED
+            DF: ENABLED
+            SMN: DISABLED
+            SEM: DISABLED
+            MP0: DISABLED
+            MP1: DISABLED
+            FUSE: DISABLED
+            MCA: DISABLED
+            VCN: DISABLED
+            JPEG: DISABLED
+            IH: DISABLED
+            MPIO: DISABLED
+    PARTITION:
+        ACCELERATOR_PARTITION: N/A
+        MEMORY_PARTITION: N/A
+        PARTITION_ID: 0
+    SOC_PSTATE: N/A
+    XGMI_PLPD: N/A
+    PROCESS_ISOLATION: Disabled
+    NUMA:
+        NODE: 0
+        AFFINITY: 0
+    VRAM:
+        TYPE: GDDR6
+        VENDOR: SAMSUNG
+        SIZE: 49136 MB
+        BIT_WIDTH: 384
+        MAX_BANDWIDTH: N/A
+    CACHE_INFO:
+        CACHE_0:
+            CACHE_PROPERTIES: DATA_CACHE, SIMD_CACHE
+            CACHE_SIZE: 32 KB
+            CACHE_LEVEL: 1
+            MAX_NUM_CU_SHARED: 1
+            NUM_CACHE_INSTANCE: 96
+        CACHE_1:
+            CACHE_PROPERTIES: INST_CACHE, SIMD_CACHE
+            CACHE_SIZE: 32 KB
+            CACHE_LEVEL: 1
+            MAX_NUM_CU_SHARED: 2
+            NUM_CACHE_INSTANCE: 48
+        CACHE_2:
+            CACHE_PROPERTIES: DATA_CACHE, SIMD_CACHE
+            CACHE_SIZE: 16 KB
+            CACHE_LEVEL: 1
+            MAX_NUM_CU_SHARED: 2
+            NUM_CACHE_INSTANCE: 48
+        CACHE_3:
+            CACHE_PROPERTIES: DATA_CACHE, SIMD_CACHE
+            CACHE_SIZE: 256 KB
+            CACHE_LEVEL: 1
+            MAX_NUM_CU_SHARED: 8
+            NUM_CACHE_INSTANCE: 12
+        CACHE_4:
+            CACHE_PROPERTIES: DATA_CACHE, SIMD_CACHE
+            CACHE_SIZE: 6144 KB
+            CACHE_LEVEL: 2
+            MAX_NUM_CU_SHARED: 96
+            NUM_CACHE_INSTANCE: 1
+        CACHE_5:
+            CACHE_PROPERTIES: DATA_CACHE, SIMD_CACHE
+            CACHE_SIZE: 98304 KB
+            CACHE_LEVEL: 3
+            MAX_NUM_CU_SHARED: 96
+            NUM_CACHE_INSTANCE: 1
+    CLOCK:
+        SYS:
+            CURRENT LEVEL: 0
+            FREQUENCY_LEVELS:
+                LEVEL 0: 42 MHz
+                LEVEL 1: 500 MHz
+                LEVEL 2: 1760 MHz
+        MEM:
+            CURRENT LEVEL: 0
+            FREQUENCY_LEVELS:
+                LEVEL 0: 96 MHz
+                LEVEL 1: 456 MHz
+                LEVEL 2: 772 MHz
+                LEVEL 3: 1124 MHz
+        DF:
+            CURRENT LEVEL: 1
+            FREQUENCY_LEVELS:
+                LEVEL 0: 601 MHz
+                LEVEL 1: 1000 MHz
+                LEVEL 2: 1200 MHz
+                LEVEL 3: 1600 MHz
+                LEVEL 4: 1801 MHz
+                LEVEL 5: 2201 MHz
+                LEVEL 6: 2251 MHz
+                LEVEL 7: 2301 MHz
+        SOC:
+            CURRENT LEVEL: 1
+            FREQUENCY_LEVELS:
+                LEVEL 0: 500 MHz
+                LEVEL 1: 600 MHz
+                LEVEL 2: 1500 MHz
+        DCEF:
+            CURRENT LEVEL: 0
+            FREQUENCY_LEVELS:
+                LEVEL 0: 145 MHz
+                LEVEL 1: 1563 MHz
+        VCLK0:
+            CURRENT LEVEL: 0
+            FREQUENCY_LEVELS:
+                LEVEL 0: 25 MHz
+        VCLK1:
+            CURRENT LEVEL: 0
+            FREQUENCY_LEVELS:
+                LEVEL 0: 25 MHz
+        DCLK0:
+            CURRENT LEVEL: 0
+            FREQUENCY_LEVELS:
+                LEVEL 0: 25 MHz
+        DCLK1:
+            CURRENT LEVEL: 0
+            FREQUENCY_LEVELS:
+                LEVEL 0: 25 MHz
+
+
+GPU: 0
+    USAGE:
+        GFX_ACTIVITY: 0 %
+        UMC_ACTIVITY: 0 %
+        MM_ACTIVITY: 0 %
+        VCN_ACTIVITY: [0 %, N/A, N/A, N/A]
+        JPEG_ACTIVITY: [N/A, N/A, N/A, N/A, N/A, N/A, N/A, N/A, N/A, N/A, N/A, N/A, N/A, N/A, N/A, N/A, N/A, N/A, N/A, N/A, N/A, N/A, N/A, N/A, N/A, N/A, N/A, N/A, N/A, N/A, N/A, N/A]
+        GFX_BUSY_INST: N/A
+        JPEG_BUSY: N/A
+        VCN_BUSY: N/A
+    POWER:
+        SOCKET_POWER: 25 W
+        GFX_VOLTAGE: 715 mV
+        SOC_VOLTAGE: 700 mV
+        MEM_VOLTAGE: 678 mV
+        THROTTLE_STATUS: UNTHROTTLED
+        POWER_MANAGEMENT: ENABLED
+    CLOCK:
+        GFX_0:
+            CLK: 36 MHz
+            MIN_CLK: 500 MHz
+            MAX_CLK: 1760 MHz
+            CLK_LOCKED: N/A
+            DEEP_SLEEP: ENABLED
+        GFX_1:
+            CLK: N/A
+            MIN_CLK: N/A
+            MAX_CLK: N/A
+            CLK_LOCKED: N/A
+            DEEP_SLEEP: N/A
+        GFX_2:
+            CLK: N/A
+            MIN_CLK: N/A
+            MAX_CLK: N/A
+            CLK_LOCKED: N/A
+            DEEP_SLEEP: N/A
+        GFX_3:
+            CLK: N/A
+            MIN_CLK: N/A
+            MAX_CLK: N/A
+            CLK_LOCKED: N/A
+            DEEP_SLEEP: N/A
+        GFX_4:
+            CLK: N/A
+            MIN_CLK: N/A
+            MAX_CLK: N/A
+            CLK_LOCKED: N/A
+            DEEP_SLEEP: N/A
+        GFX_5:
+            CLK: N/A
+            MIN_CLK: N/A
+            MAX_CLK: N/A
+            CLK_LOCKED: N/A
+            DEEP_SLEEP: N/A
+        GFX_6:
+            CLK: N/A
+            MIN_CLK: N/A
+            MAX_CLK: N/A
+            CLK_LOCKED: N/A
+            DEEP_SLEEP: N/A
+        GFX_7:
+            CLK: N/A
+            MIN_CLK: N/A
+            MAX_CLK: N/A
+            CLK_LOCKED: N/A
+            DEEP_SLEEP: N/A
+        MEM_0:
+            CLK: 96 MHz
+            MIN_CLK: 456 MHz
+            MAX_CLK: 1124 MHz
+            CLK_LOCKED: N/A
+            DEEP_SLEEP: DISABLED
+        VCLK_0:
+            CLK: 25 MHz
+            MIN_CLK: 513 MHz
+            MAX_CLK: 2934 MHz
+            CLK_LOCKED: N/A
+            DEEP_SLEEP: ENABLED
+        VCLK_1:
+            CLK: N/A
+            MIN_CLK: N/A
+            MAX_CLK: N/A
+            CLK_LOCKED: N/A
+            DEEP_SLEEP: N/A
+        DCLK_0:
+            CLK: 25 MHz
+            MIN_CLK: N/A
+            MAX_CLK: N/A
+            CLK_LOCKED: N/A
+            DEEP_SLEEP: N/A
+        DCLK_1:
+            CLK: N/A
+            MIN_CLK: N/A
+            MAX_CLK: N/A
+            CLK_LOCKED: N/A
+            DEEP_SLEEP: N/A
+        FCLK_0:
+            CLK: 1000 MHz
+            MIN_CLK: 601 MHz
+            MAX_CLK: 2301 MHz
+            CLK_LOCKED: N/A
+            DEEP_SLEEP: ENABLED
+        SOCCLK_0:
+            CLK: 600 MHz
+            MIN_CLK: 500 MHz
+            MAX_CLK: 1500 MHz
+            CLK_LOCKED: N/A
+            DEEP_SLEEP: DISABLED
+    TEMPERATURE:
+        EDGE: 29 °C
+        HOTSPOT: 36 °C
+        MEM: 34 °C
+    PCIE:
+        WIDTH: 16
+        SPEED: 16 GT/s
+        BANDWIDTH: N/A
+        REPLAY_COUNT: N/A
+        L0_TO_RECOVERY_COUNT: N/A
+        REPLAY_ROLL_OVER_COUNT: N/A
+        NAK_SENT_COUNT: N/A
+        NAK_RECEIVED_COUNT: N/A
+        CURRENT_BANDWIDTH_SENT: N/A
+        CURRENT_BANDWIDTH_RECEIVED: N/A
+        MAX_PACKET_SIZE: N/A
+        LC_PERF_OTHER_END_RECOVERY: N/A
+    ECC:
+        TOTAL_CORRECTABLE_COUNT: 18672
+        TOTAL_UNCORRECTABLE_COUNT: 18672
+        TOTAL_DEFERRED_COUNT: 0
+        CACHE_CORRECTABLE_COUNT: 0
+        CACHE_UNCORRECTABLE_COUNT: 0
+    ECC_BLOCKS:
+        UMC:
+            CORRECTABLE_COUNT: 18672
+            UNCORRECTABLE_COUNT: 18672
+            DEFERRED_COUNT: 0
+    FAN:
+        SPEED: 51
+        MAX: 255
+        RPM: 912
+        USAGE: 20.0 %
+    VOLTAGE_CURVE:
+        POINT_0_FREQUENCY: N/A
+        POINT_0_VOLTAGE: N/A
+        POINT_1_FREQUENCY: N/A
+        POINT_1_VOLTAGE: N/A
+        POINT_2_FREQUENCY: N/A
+        POINT_2_VOLTAGE: N/A
+    OVERDRIVE: N/A
+    MEM_OVERDRIVE: N/A
+    PERF_LEVEL: AMDSMI_DEV_PERF_LEVEL_AUTO
+    XGMI_ERR: N/A
+    VOLTAGE:
+        VDDBOARD: N/A
+    ENERGY:
+        TOTAL_ENERGY_CONSUMPTION: 8222.693 J
+    MEM_USAGE:
+        TOTAL_VRAM: 49136 MB
+        USED_VRAM: 25 MB
+        FREE_VRAM: 49111 MB
+        TOTAL_VISIBLE_VRAM: 49136 MB
+        USED_VISIBLE_VRAM: 25 MB
+        FREE_VISIBLE_VRAM: 49111 MB
+        TOTAL_GTT: 257824 MB
+        USED_GTT: 13 MB
+        FREE_GTT: 257811 MB
+    THROTTLE:
+        ACCUMULATION_COUNTER: N/A
+        PROCHOT_ACCUMULATED: N/A
+        PPT_ACCUMULATED: N/A
+        SOCKET_THERMAL_ACCUMULATED: N/A
+        VR_THERMAL_ACCUMULATED: N/A
+        HBM_THERMAL_ACCUMULATED: N/A
+        GFX_CLK_BELOW_HOST_LIMIT_ACCUMULATED: N/A
+        PROCHOT_VIOLATION_STATUS: N/A
+        PPT_VIOLATION_STATUS: N/A
+        SOCKET_THERMAL_VIOLATION_STATUS: N/A
+        VR_THERMAL_VIOLATION_STATUS: N/A
+        HBM_THERMAL_VIOLATION_STATUS: N/A
+        GFX_CLK_BELOW_HOST_LIMIT_VIOLATION_STATUS: N/A
+        PROCHOT_VIOLATION_ACTIVITY: N/A
+        PPT_VIOLATION_ACTIVITY: N/A
+        SOCKET_THERMAL_VIOLATION_ACTIVITY: N/A
+        VR_THERMAL_VIOLATION_ACTIVITY: N/A
+        HBM_THERMAL_VIOLATION_ACTIVITY: N/A
+        GFX_CLK_BELOW_HOST_LIMIT_VIOLATION_ACTIVITY: N/A

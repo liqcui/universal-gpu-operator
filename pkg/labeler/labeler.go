@@ -46,6 +46,10 @@ type Input struct {
 	// VendorReady records per-vendor readiness so a partially broken node is not
 	// labelled ready.
 	VendorReady map[vendors.ID]bool
+	// VendorLabels carries adapter-provided labels in the vendor's own family
+	// (amd.com/gpu.*, thead.com/ppu.present, ppu.alibabacloud.com/gpu.*, ...),
+	// so node selectors written for the official operators keep working.
+	VendorLabels map[string]string
 }
 
 // noneValue is the honest value for a label whose subject does not exist.
@@ -101,13 +105,27 @@ func Compute(in Input) map[string]string {
 		out[resource.LabelProduct] = ""
 	}
 	if m := dominantInt(perMemory); m > 0 {
-		out[resource.LabelMemory] = fmt.Sprintf("%dGB", m/1024)
+		// Round up: sysfs reports usable VRAM after driver/ECC carve-outs, so a
+		// 48 GiB card reads as e.g. 49136 MiB and truncating prints "47GB" —
+		// a selector written against the datasheet would never match.
+		giB := (m + 1023) / 1024
+		out[resource.LabelMemory] = fmt.Sprintf("%dGB", giB)
 	} else {
 		out[resource.LabelMemory] = ""
 	}
 	out[resource.LabelPartition] = partition
 
 	out[resource.LabelReady] = boolStr(ready(present, perVendor, in.VendorReady))
+
+	// Adapter-provided ecosystem labels. Values are sanitized with the same rule
+	// as the unified labels (product names become AMD_Radeon_Pro_W7900D, matching
+	// the official AMD labeller).
+	for k, v := range in.VendorLabels {
+		if k == "" || v == "" {
+			continue
+		}
+		out[k] = sanitize(v)
+	}
 	return out
 }
 
@@ -299,6 +317,11 @@ func sanitize(v string) string {
 		switch {
 		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
 			out = append(out, r)
+		case r == ' ' || r == '\t':
+			// Product names ("AMD Radeon Pro W7900D") become vendor-neutral
+			// label values; the official AMD labeller encodes spaces as '_'
+			// (AMD_Radeon_Pro_W7900D), so match that instead of '-'.
+			out = append(out, '_')
 		default:
 			out = append(out, '-')
 		}

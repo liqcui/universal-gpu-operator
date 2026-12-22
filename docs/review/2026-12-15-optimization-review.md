@@ -317,12 +317,10 @@ Intel 顺带暴露了三个通用陷阱，都已写进 0004/0006：
 `go test ./internal/scheduler/...`（vendor/model 硬过滤、前缀匹配、未知型号 fail closed、
 native 资源容量读取）。
 
-### 附：一个必须在上线前处理的命名问题
+### 附：一个必须在上线前处理的命名问题（v0.2 已处理）
 
-API group 是 `accelerator.example.com`，标签前缀里也有 `ppu.example.com/vendor`。`example.com` 是 RFC 2606 保留域，出现在生产 CRD/标签里意味着：
-- 与其他用同一占位域的工具冲突时无法仲裁；
-- 升级到自有域需要迁移 CRD（`kubectl get --raw` 迁移 + 重打标签），越晚越贵。
-**建议**：确定正式域（如 `accelerator.<your-domain>`）后一次性改名，并在 ADR 中记录迁移步骤。本次未改，因为域名的选择属于产品决策，不应由评审代定。
+评审时 API group 是 `accelerator.example.com`，`example.com` 是 RFC 2606 保留域，出现在生产 CRD 里意味着与其他用同一占位域的工具冲突时无法仲裁。**v0.2 已把 group 改为 `accelerator.ugo.ai`**（CRD 文件、RBAC、webhook、agent 的 profile 写入、样例同步更新）。
+适配器私有标签里仍有 `ppu.example.com/vendor`（`theader` 适配器，目前无核心代码使用）；它不会进入统一标签族，可随适配器单独改。
 
 ---
 

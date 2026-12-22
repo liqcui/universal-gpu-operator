@@ -1,9 +1,16 @@
 # Node agent image. Also the node labeler: same binary, different --role.
 #
-# scratch on purpose, and for a specific reason: the agent hosts the gRPC device
-# plugin that the kubelet dials over a unix socket in /var/lib/kubelet/device-plugins.
-# A minimal image with no shell means a compromised device-plugin process cannot
-# exec a vendor tool, and it keeps the image under ~20MB for offline transfer.
+# The runtime base is a minimal glibc distribution (Ubuntu 24.04, matching the
+# supported nodes), not scratch. The device plugin itself is static and needs no
+# libc, but per-card telemetry for T-Head PPU comes from the HOST's ppu-smi, which
+# is dynamically linked. Executing that binary inside a scratch container fails
+# with "no such file or directory" (the ELF interpreter is missing), and the
+# metrics/labels silently stayed empty on cluster-c. The vendor binary is still
+# NOT baked in: it is mounted from the host with the SDK.
+#
+# The image therefore does have a shell. The DaemonSet runs the agent as root
+# because it needs /dev and kubelet's device-plugin socket, so a shell is not the
+# security boundary here; readOnlyRootFilesystem and dropped capabilities are.
 #
 # What is NOT baked in: any vendor SDK, three vendor drivers, `nvidia-smi`,
 # `rocm-smi`, `ppu-smi`, `npu-smi`, `mx-smi`. All of those are read from the host
@@ -14,7 +21,7 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-ARG VERSION=v0.1.0
+ARG VERSION=v0.2
 ARG GIT_COMMIT=unknown
 ARG BUILD_DATE=unknown
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \
@@ -24,8 +31,6 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \
       -X github.com/liqcui/universal-gpu-operator/internal/version.BuildDate=${BUILD_DATE}" \
     -o /out/accelerator-agent ./cmd/agent
 
-FROM scratch
-# Static binary, no /etc/passwd: the pod runs as the host's root or as whatever
-# runAsUser the DaemonSet sets, and there is no shell to run as anyone.
+FROM harbor.isuanova.com/mirrors/docker.io/library/ubuntu:24.04
 COPY --from=build /out/accelerator-agent /accelerator-agent
 ENTRYPOINT ["/accelerator-agent"]

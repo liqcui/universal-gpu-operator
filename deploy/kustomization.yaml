@@ -5,8 +5,8 @@ namespace: accelerator-system
 
 resources:
   - namespace.yaml
-  - crd/accelerator.example.com_acceleratorclusterpolicies.yaml
-  - crd/accelerator.example.com_acceleratornodeprofiles.yaml
+  - crd/accelerator.ugo.ai_acceleratorclusterpolicies.yaml
+  - crd/accelerator.ugo.ai_acceleratornodeprofiles.yaml
   - rbac/rbac.yaml
   - manager/deployment.yaml
   - webhook/webhook.yaml
@@ -15,10 +15,10 @@ commonLabels:
   app.kubernetes.io/part-of: universal-gpu-operator
 
 images:
-  - name: harbor.isuanova.com/suanova/universal-gpu-operator
-    newTag: v0.1.0
-  - name: harbor.isuanova.com/suanova/accelerator-agent
-    newTag: v0.1.0
+  - name: harbor.isuanova.com/hybrid-gpu/universal-gpu-operator
+    newTag: v0.2
+  - name: harbor.isuanova.com/hybrid-gpu/accelerator-agent
+    newTag: v0.2
 
 # The CRDs are cluster-scoped and the workloads are namespaced; kustomize's
 # namespace transformer only rewrites namespaced resources, so listing both here is

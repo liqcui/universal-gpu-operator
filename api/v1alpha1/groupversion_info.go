@@ -1,6 +1,6 @@
 // Package v1alpha1 contains the API schema for the Universal GPU Operator.
 //
-// +groupName=accelerator.example.com
+// +groupName=accelerator.ugo.ai
 package v1alpha1
 
 import (
@@ -11,7 +11,7 @@ import (
 // GroupName is the API group. It is deliberately not "accelerator.com": the
 // unified *resource* is accelerator.com/gpu, and using the same string for the API
 // group would make RBAC rules and grep output ambiguous.
-const GroupName = "accelerator.example.com"
+const GroupName = "accelerator.ugo.ai"
 
 // Version is the served version.
 const Version = "v1alpha1"

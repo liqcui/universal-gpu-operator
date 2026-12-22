@@ -1,0 +1,53 @@
+# Smoke test for a two-vendor cluster: one pod per accelerator vendor.
+#
+# Each pod is pinned by the node label the labeler writes, requests exactly one
+# card under that vendor's native resource name, and asserts the device nodes the
+# adapter declared are actually visible inside the container. If allocation
+# injects the wrong node (or no node), the pod fails instead of starting a
+# workload that cannot initialise.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: smoke-amd
+  namespace: accelerator-system
+spec:
+  restartPolicy: Never
+  nodeSelector:
+    accelerator.com/vendor: amd
+  containers:
+    - name: check
+      image: busybox:1.36
+      command: ["/bin/sh", "-c"]
+      args:
+        - |
+          set -e
+          test -c /dev/kfd
+          ls -l /dev/kfd /dev/dri/renderD*
+          echo "amd-ok $(hostname)"
+      resources:
+        limits:
+          amd.com/gpu: 1
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: smoke-ppu
+  namespace: accelerator-system
+spec:
+  restartPolicy: Never
+  nodeSelector:
+    accelerator.com/vendor: theader
+  containers:
+    - name: check
+      image: busybox:1.36
+      command: ["/bin/sh", "-c"]
+      args:
+        - |
+          set -e
+          test -c /dev/alixpu
+          test -c /dev/alixpu_ctl
+          ls -l /dev/alixpu /dev/alixpu_ctl /dev/alixpu_ppu*
+          echo "ppu-ok $(hostname)"
+      resources:
+        limits:
+          alibabacloud.com/ppu: 1

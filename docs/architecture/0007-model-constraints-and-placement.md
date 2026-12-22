@@ -30,6 +30,23 @@
 
 全部键**每个节点每轮都写**（否则会残留上一轮的 `model`/`ready`，见评审报告 P1-1）。
 
+### 2.1 厂商生态标签（与官方对齐）
+
+labeler 同轮合并适配器 `Labels()` 返回的生态标签，让为官方 Operator 写的 nodeSelector/affinity
+直接可用，同时保留上表的统一标签族：
+
+- AMD：`amd.com/gpu.{product-name,device-id,vram,driver-version,family,cu-count,simd-count}` 与
+  `beta.amd.com/gpu.*` 镜像，外加 `feature.node.kubernetes.io/amd-gpu=true`。产品名取自内嵌的
+  libdrm `amdgpu.ids`（宿主文件较新时覆盖）；CU/SIMD/family 来自 KFD topology
+  （`simd_count / simd_per_cu`、`gfx_target_version`），与 `amd-smi static` 一致。
+- 平头哥：`thead.com/ppu.present=true`、`board-type=<model>`，以及参考实现的
+  `ppu.alibabacloud.com/gpu.*`（installed/count/product/board/family/memory/mode/ready/driver.*）
+  与 `ppu.alibabacloud.com/{device,vendor}`；另有 `ppu.example.com/*` 兼容镜像。
+- 驱动版本同时写入统一键 `accelerator.com/driver-version`。
+
+**不要**把厂商标签放进 `accelerator.com/*`：统一层只统一资源名/标签名/指标名/生命周期，
+厂商生态名保留在原命名空间里，避免不同厂商的同名键冲突。
+
 ## 3. 三种写法（都是可执行的）
 
 ### 3.1 资源名选厂商（最低成本，推荐）

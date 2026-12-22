@@ -95,8 +95,10 @@ func TestUnverifiedAdaptersPublishNoPCIMatch(t *testing.T) {
 			t.Errorf("adapter %q publishes an empty vendor ID list", id)
 		}
 		for _, class := range m.Classes {
-			if len(class) != 6 {
-				t.Errorf("adapter %q publishes class %q; NFD reports 6-digit codes", id, class)
+			// NFD reports class+subclass (four hex digits) in pci.device and in
+			// its pci-<class>_<vendor> labels. A six-digit value never matches.
+			if len(class) != 4 {
+				t.Errorf("adapter %q publishes class %q; NFD reports 4-digit codes", id, class)
 			}
 		}
 	}

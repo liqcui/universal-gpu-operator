@@ -77,6 +77,10 @@ type AcceleratorNodeProfileStatus struct {
 	LastUpdated        metav1.Time `json:"lastUpdated,omitempty"`
 	// Vendors is ordered by vendor ID for stable output.
 	Vendors []VendorStatus `json:"vendors,omitempty"`
+	// Devices is the total allocatable-or-reported device count across vendors.
+	// It exists so `kubectl get anp` has one number to show; summing arrays in a
+	// printcolumn is not expressible.
+	Devices int32 `json:"devices,omitempty"`
 	// Warnings are non-fatal discovery problems (partial procfs reads, etc.).
 	Warnings []string `json:"warnings,omitempty"`
 }
@@ -85,7 +89,7 @@ type AcceleratorNodeProfileStatus struct {
 // +kubebuilder:resource:scope=Cluster,shortName=anp
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Vendors",type=string,JSONPath=`.status.vendors[*].id`
-// +kubebuilder:printcolumn:name="Devices",type=integer,JSONPath=`.status.vendors[*].devices`
+// +kubebuilder:printcolumn:name="Devices",type=integer,JSONPath=`.status.devices`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 // AcceleratorNodeProfile is a per-node hardware report written by the node agent.

@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/liqcui/universal-gpu-operator/pkg/discovery"
@@ -71,13 +72,15 @@ type NativeResourceProvider interface {
 // PCIMatch is an adapter's PCI match expressed as data.
 //
 // Values are lowercase hex without "0x", matching discovery.PCIDevice after
-// normalization. Classes are full 6-digit codes ("030000"), because NFD's
-// pci.device class attribute uses that form.
+// normalization. Classes are NFD's four-digit class+subclass form ("0300",
+// "0302", "0380") because they are consumed verbatim by NodeFeatureRule; NFD
+// strips the programming-interface byte. The 6-digit sysfs form is only used by
+// Match(), which compares with a prefix and is unaffected.
 type PCIMatch struct {
 	// VendorIDs are accepted PCI vendor IDs.
 	VendorIDs []string `json:"vendorIDs"`
 	// Classes limits the match to these PCI classes. Empty means "the display
-	// class family" (030000/030200/038000).
+	// class family" (0300/0302/0380, NFD's 4-digit form).
 	Classes []string `json:"classes,omitempty"`
 }
 
@@ -116,10 +119,26 @@ type Mount struct {
 // "not measured" is distinguishable from "measured zero" — a zero utilization
 // reading and an unavailable utilization reading are very different claims.
 type Usage struct {
-	MemoryUsedMiB  int `json:"memoryUsedMiB,omitempty"`
+	MemoryUsedMiB int `json:"memoryUsedMiB,omitempty"`
+	// All optional telemetry below uses -1 for "not measured on this cycle".
+	// Zero is a real reading (0 °C, 0 %, 0 errors) and must not be confused with
+	// a file that returned EBUSY or a property the vendor SDK rejected.
 	UtilizationPct int `json:"utilizationPct,omitempty"`
-	TemperatureC   int `json:"temperatureC,omitempty"`
-	ECCErrors      int `json:"eccErrors,omitempty"`
+	// TemperatureC is the primary GPU/edge temperature.
+	TemperatureC   int     `json:"temperatureC,omitempty"`
+	JunctionTempC  int     `json:"junctionTempC,omitempty"`
+	MemoryTempC    int     `json:"memoryTempC,omitempty"`
+	ECCErrors      int     `json:"eccErrors,omitempty"`
+	PowerWatts     float64 `json:"powerWatts,omitempty"`
+	SMClockMHz     int     `json:"smClockMHz,omitempty"`
+	MemoryClockMHz int     `json:"memoryClockMHz,omitempty"`
+	// MemoryCopyUtilPct is the memory-controller utilisation (DCGM MEM_COPY_UTIL).
+	MemoryCopyUtilPct int `json:"memoryCopyUtilPct,omitempty"`
+	PCIeLinkWidth     int `json:"pcieLinkWidth,omitempty"`
+	PCIeLinkGen       int `json:"pcieLinkGen,omitempty"`
+	// RetiredPagesPending / XIDErrors feed health and the DCGM-compatible alerts.
+	RetiredPagesPending int `json:"retiredPagesPending,omitempty"`
+	XIDErrors           int `json:"xidErrors,omitempty"`
 }
 
 // Device is one allocatable accelerator.
@@ -311,4 +330,28 @@ func Allocatable(devices []Device) []Device {
 		}
 	}
 	return out
+}
+
+// DominantLabel returns the most frequent non-empty value of key across each
+// device's Labels map. Ties break lexicographically so node patches are stable.
+// It is the shared aggregation rule for vendor-specific node labels.
+func DominantLabel(devices []Device, key string) string {
+	counts := map[string]int{}
+	for _, d := range devices {
+		if v := d.Labels[key]; v != "" {
+			counts[v]++
+		}
+	}
+	best, bestN := "", 0
+	keys := make([]string, 0, len(counts))
+	for k := range counts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if counts[k] > bestN {
+			best, bestN = k, counts[k]
+		}
+	}
+	return best
 }

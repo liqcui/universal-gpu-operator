@@ -192,8 +192,9 @@ sources:
 	//   - a vendor disabled by policy must not get a rule, otherwise
 	//     spec.vendors[x].enabled=false still labels nodes for x and the agent's
 	//     nodeSelector drags it onto hardware it was told to ignore;
-	//   - an adapter that vouches for no ID (an unverified placeholder, e.g. metax
-	//     before 0x9999 is confirmed) publishes an empty match and gets no rule.
+	//   - an adapter that vouches for no ID (an unverified placeholder, as metax
+	//     was before its 0x9999 was confirmed on hardware) publishes an empty
+	//     match and gets no rule.
 	//
 	// Values carry no "0x" prefix because that is what NFD reports for
 	// pci.device — verified against the NFD source, not assumed.
@@ -399,6 +400,9 @@ func (r *PolicyReconciler) renderAgent(ctx context.Context, p *v1alpha1.Accelera
 			// itself is never baked in.
 			{Path: "/usr/local/bin", ReadOnly: true},
 			{Path: "/opt/PPU_SDK", ReadOnly: true, Create: true},
+			// MetaX's mx-smi lives at /opt/mxdriver/bin/mx-smi on the host. Same
+			// rule: host binary, never baked into the image.
+			{Path: "/opt/mxdriver", ReadOnly: true, Create: true},
 			// libdrm's amdgpu.ids maps AMD PCI IDs to marketing names (same
 			// table the official node-labeller uses).
 			{Path: "/usr/share/libdrm", ReadOnly: true, Create: true},
@@ -460,6 +464,8 @@ func (r *PolicyReconciler) renderLabeler(ctx context.Context, p *v1alpha1.Accele
 			// unless the PPU adapter enumerates.
 			{Path: "/usr/local/bin", ReadOnly: true},
 			{Path: "/opt/PPU_SDK", ReadOnly: true, Create: true},
+			// MetaX mx-smi / per-card sysfs for the metax product/memory labels.
+			{Path: "/opt/mxdriver", ReadOnly: true, Create: true},
 			// Product names for the model/product labels (AMD amdgpu.ids).
 			{Path: "/usr/share/libdrm", ReadOnly: true, Create: true},
 		},
@@ -479,7 +485,7 @@ func (r *PolicyReconciler) renderValidator(ctx context.Context, p *v1alpha1.Acce
 	script := `set -e
 echo "devices:"; ls -l /dev | head -40 || true
 echo "validation: a device node from the allocation is expected below"
-for p in /dev/nvidia0 /dev/alixpu_ppu0 /dev/davinci0 /dev/kfd; do [ -e "$p" ] && echo "found $p" && exit 0; done
+for p in /dev/nvidia0 /dev/alixpu_ppu0 /dev/davinci0 /dev/kfd /dev/mxcd; do [ -e "$p" ] && echo "found $p" && exit 0; done
 echo "no vendor device node visible in the container" >&2
 exit 1`
 

@@ -34,7 +34,7 @@ Into the install namespace:
 | NodeFeatureRule `accelerator-detection` | One rule per vendor, each setting `accelerator.com/device=true` and `accelerator.com/vendor=<id>` |
 
 The rule is **per vendor on purpose**. One combined rule produces the message
-"the accelerator rule did not match"; five rules produce "the metax rule did not
+"the accelerator rule did not match"; six rules produce "the metax rule did not
 match", which is the actual question being asked.
 
 ## The whitelist trap
@@ -50,7 +50,7 @@ Different vendors sit on different classes:
 | AMD | `1002` | `0300`/`0302` | yes |
 | T-Head PPU | `1ded` | `0302` | yes, but only after the whitelist is widened for the `0380` SKUs |
 | Huawei Ascend | `19e5` | `1200` (processing accelerator) | **no** |
-| MetaX | `9999` (unverified) | `0302`/`1200` | class-dependent |
+| MetaX | `9999` (verified on cluster-c) | `0380` (`9999:4000`, C550) | yes after the `03` whitelist |
 
 The operator writes `deviceClassWhitelist: ["03"]` because it only owns the
 config; widening past `03` requires the NFD worker to trust the feature source.

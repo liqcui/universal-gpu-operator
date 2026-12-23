@@ -111,7 +111,7 @@ func (a *Adapter) PCIMatch() vendors.PCIMatch {
 |---|---|
 | `NativeResources()` | 该厂商的历史清单不会被 webhook 改写，节点也不会额外上报原生资源名 |
 | `PCIMatch()` | 该厂商节点不会自动获得 `accelerator.com/device=true`，agent 的 nodeSelector 选不到它 |
-| `PCIMatch()` 返回占位 ID | 更糟：别人的卡会被标成本厂商并被分配出去（沐曦的 `0x9999` 就因此不产出规则） |
+| `PCIMatch()` 返回占位 ID | 更糟：别人的卡会被标成本厂商并被分配出去（沐曦的 `0x9999` 在 2026-12-23 真机核对前就因此不产出规则） |
 
 生成出来的 NodeFeatureRule 形如（`accelerator-detection`，由 controller 每轮渲染）：
 

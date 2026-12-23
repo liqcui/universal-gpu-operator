@@ -79,15 +79,23 @@ func TestIntelPublishesBothKMDResourceNames(t *testing.T) {
 	}
 }
 
-// A PCI match with no vendor IDs must never be rendered into a NodeFeatureRule:
-// that is how an unverified placeholder (metax 0x9999) stays out of the cluster.
-func TestUnverifiedAdaptersPublishNoPCIMatch(t *testing.T) {
+// A PCI match must be backed by a verified vendor ID. MetaX's 0x9999 was a
+// placeholder in earlier builds and was confirmed on cluster-c (lspci reports
+// 9999:4000, class 0380) on 2026-12-23, so all six adapters now publish a rule.
+// Every published class must be NFD's four-digit form: NFD reports class+subclass
+// in pci.device and in its pci-<class>_<vendor> labels, so a six-digit value
+// never matches.
+func TestVerifiedAdaptersPublishPCIMatch(t *testing.T) {
 	matches := vendors.PCIMatches()
-	if _, ok := matches[vendors.MetaX]; ok {
-		t.Fatal("metax still publishes a PCI match with its placeholder ID; it would label other vendors' cards")
+	if len(matches) != 6 {
+		t.Fatalf("want 6 verified adapters with a PCI match, got %d: %v", len(matches), matches)
 	}
-	if len(matches) != 5 {
-		t.Fatalf("want 5 verified adapters with a PCI match, got %d: %v", len(matches), matches)
+	metax, ok := matches[vendors.MetaX]
+	if !ok {
+		t.Fatal("metax must publish its verified PCI match")
+	}
+	if len(metax.VendorIDs) != 1 || metax.VendorIDs[0] != "9999" {
+		t.Errorf("metax vendor IDs = %v, want [9999]", metax.VendorIDs)
 	}
 
 	for id, m := range matches {
@@ -95,8 +103,6 @@ func TestUnverifiedAdaptersPublishNoPCIMatch(t *testing.T) {
 			t.Errorf("adapter %q publishes an empty vendor ID list", id)
 		}
 		for _, class := range m.Classes {
-			// NFD reports class+subclass (four hex digits) in pci.device and in
-			// its pci-<class>_<vendor> labels. A six-digit value never matches.
 			if len(class) != 4 {
 				t.Errorf("adapter %q publishes class %q; NFD reports 4-digit codes", id, class)
 			}

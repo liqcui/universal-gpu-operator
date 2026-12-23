@@ -1,0 +1,30 @@
+# Smoke test for a MetaX C550 node.
+#
+# Requests one card under the native resource name, then asserts the device
+# nodes the adapter declared are visible inside the container and that the
+# official-compatible MACA environment was injected. If allocation injects the
+# wrong DRM node (e.g. card0, the BMC) the glob still matches; pin the exact
+# pair via the device plugin log/profile when debugging a real workload.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: smoke-metax
+  namespace: accelerator-system
+spec:
+  restartPolicy: Never
+  nodeSelector:
+    accelerator.com/vendor: metax
+  containers:
+    - name: check
+      image: busybox:1.36
+      command: ["/bin/sh", "-c"]
+      args:
+        - |
+          set -e
+          test -c /dev/mxcd
+          test "${MACA_PATH:-}" = "/opt/maca"
+          ls -l /dev/mxcd /dev/dri/card* /dev/dri/renderD*
+          echo "metax-ok $(hostname)"
+      resources:
+        limits:
+          metax-tech.com/gpu: 1

@@ -17,8 +17,8 @@ spec:
   namespace: accelerator-system
 
   images:
-    agent: harbor.isuanova.com/hybrid-gpu/accelerator-agent:v0.2
-    nodeLabeler: harbor.isuanova.com/hybrid-gpu/accelerator-agent:v0.2
+    agent: harbor.isuanova.com/hybrid-gpu/accelerator-agent:v0.3
+    nodeLabeler: harbor.isuanova.com/hybrid-gpu/accelerator-agent:v0.3
     validator: busybox:1.36
 
   compatibility:

@@ -86,7 +86,7 @@ type Capabilities struct {
 | nvidia | ✅ | ✅ | ✅（A100+） | ⚠️ vGPU（未实现） | ✅ DCGM | ✅ NVLink/NUMA | ✅ `/dev/nvidiactl` |
 | amd | ❌ | ⚠️（ROCm 可选） | ❌ | ❌ | ✅ | ✅ XGMI/NUMA | ❌ |
 | theader | ❌ | ❌ | ⚠️（仅 810E/610E 支持，本实现不启用） | ❌ | ✅ ppu-smi | ⚠️ 仅 NUMA | ✅ `/dev/alixpu`、`/dev/alixpu_ctl` |
-| metax | ❌ | ❌ | ❌ | ⚠️（厂商 SDK 支持） | ⚠️ | ❌ | ⚠️ |
+| metax | ❌ | ❌ | ❌ | ❌（厂商 SDK 支持，本实现不启用） | ✅ mx-smi + sysfs | ✅ NUMA | ✅ `/dev/mxcd` |
 | ascend | ✅ | ❌ | ❌ | ❌ | ⚠️ `npu-smi` | ⚠️ HCCS | ✅ `/dev/davinci_manager` |
 
 `⚠️` = 硬件/驱动或本实现未覆盖，Profile 里如实写 false/未验证，**不许写 true 然后靠运行时报错**。
@@ -135,9 +135,15 @@ var (
 
 ### metax（沐曦）
 
-- 匹配：**PCI vendor ID 未经核实**，代码里是 `0x9999` 占位并附 `// UNVERIFIED` 注释 + 启动时打印告警。上线前必须 `lspci -nn | grep -i metax` 核对。
-- 枚举：`/dev/mxcd` + `/sys/class/drm/card*`；型号从 `mx-smi` 或 sysfs `device` 推断。
-- 能力：Slicing 标 false（未实现），MIG false。
+- 匹配：`9999`，class 前缀 `03`（cluster-c 实机确认 `9999:4000`，class `0380`，MetaX C550）。
+- 枚举：`/dev/mxcd` 共享控制节点必须存在；每张卡按 BDF 从 `/sys/bus/pci/devices/<bdf>/drm` 读出 `cardN` / `renderDN`（BMC 占 `card0`，GPU 是 `card1..`，不能按索引猜），设备节点为 `/dev/mxcd + /dev/dri/cardN + /dev/dri/renderDN`；`/dev/mxcd` 缺失时整机 `ErrNotReady`，DRM 缺失的卡报 `Unknown` 不可分配。
+- UUID/型号：`mx-smi -L` 给出 `GPU-<uuid>` 与 `MXC550`；`mx-smi` 不可用时退回 BDF 与 sysfs `smi/showcardname`。宿主机二进制在 `/opt/mxdriver/bin/mx-smi`（`/usr/bin/mx-smi` 是指向它的符号链接），由 hostPath 挂载，不烘焙进镜像。
+- 驱动：`metax` 模块 + `/sys/module/metax/version`（实测 3.100.2）。
+- 显存：`mem_vram_total/used` 为 kB（67108864 kB = 65536 MiB = 64 GiB）；`mem_vram_*` 在非 privileged 容器也可读，是 `smi` 不可读时的降级路径。
+- 指标：`mx-smi -j`（实测 3.100.2 返回退出码 26 但 stdout 是完整 JSON，必须解析 stdout 而非 gate 在退出码）+ per-card `smi` sysfs（`showtemp` 单位为 0.01 °C、`showclocks`、`pcicurrentlinkspeed/width`）→ 显存/利用率/hotspot 温度/板卡功耗/XCORE+MC 时钟/PCIe 宽度与代际/ECC；`showmem*`、`showtemp`、`showclocks` 等在非 privileged 容器返回 EPERM（"MetaX Sysfs File Unaccessible"），因此 agent/labeler 需 `privileged=true`。
+- 标签：`metax-tech.com/gpu.{installed,product,memory,family,driver.major,driver.minor,driver.patch}` 与官方 `metax-gpu-label` 对齐；`sriov`/`maca.ready`/`runtime.ready` 属官方运行时组件，不代写。
+- 运行时：无 hook（`NeedsRuntimeHook=false`），分配时注入与官方一致的 `MACA_PATH`/`MACA_CLANG_PATH`；`/opt/maca` 与 `metax` containerd runtime 由节点预装或官方 `metax-container-runtime`/`metax-maca` 提供。
+- 能力：Slicing/SR-IOV/vfio-gpu 标 false（未实现），MIG false，Topology true（PCI sysfs NUMA）。
 
 ### ascend（昇腾）
 

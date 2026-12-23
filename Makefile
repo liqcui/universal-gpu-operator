@@ -3,7 +3,7 @@
 # Two targets matter: `verify` (the gate — run this before trusting anything here)
 # and `image` (what a release runs). Everything else is convenience.
 
-VERSION        ?= v0.2
+VERSION        ?= v0.3
 GIT_COMMIT     ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 BUILD_DATE     ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 IMAGE_REGISTRY ?= harbor.isuanova.com/hybrid-gpu

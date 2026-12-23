@@ -1,0 +1,53 @@
+# MetaX (沐曦) C550 on one control plane.
+#
+# Shape used for the cluster-c validation (2026-12-23): one node with eight
+# MetaX C550 (MXC550, 64 GiB, driver 3.100.2). Cards are advertised under the
+# ecosystem resource name metax-tech.com/gpu, so existing MXMACA workloads keep
+# the resource name they always used.
+#
+# The MetaX driver restricts the per-card smi sysfs attributes and mx-smi
+# queries to privileged containers (unprivileged reads return EPERM / "MetaX
+# Sysfs File Unaccessible"). Allocation itself does not need it; labels and
+# metrics do, which is why devicePlugin and labeler enable privileged=true.
+# The node still needs the MetaX user-space runtime/MACA (the official
+# metax-container-runtime + metax-maca DaemonSets, or a preinstalled equivalent).
+apiVersion: accelerator.ugo.ai/v1alpha1
+kind: AcceleratorClusterPolicy
+metadata:
+  name: cluster
+spec:
+  unifiedResource: accelerator.com/gpu
+
+  compatibility:
+    mode: native
+
+  driver:
+    mode: validate
+    minVersions:
+      # The mx-smi JSON/sysfs layout this adapter parses was verified on 3.100.2.
+      metax: "3.100.0"
+
+  scheduling:
+    enabled: false
+
+  components:
+    validator:
+      state: ignored
+    devicePlugin:
+      privileged: true
+    labeler:
+      privileged: true
+
+  vendors:
+    metax:
+      enabled: true
+    nvidia:
+      enabled: false
+    amd:
+      enabled: false
+    ascend:
+      enabled: false
+    theader:
+      enabled: false
+    intel:
+      enabled: false

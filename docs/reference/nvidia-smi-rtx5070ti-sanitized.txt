@@ -1,0 +1,103 @@
+# nvidia-smi 真机样本（RTX 5070 Ti，driver 595.91.07 / CUDA 13.2）
+
+> 来源：`nvidia-node-01`（只读采集，2026-12-24）。官方 GPU Operator v26.7.2 运行中。
+> 脱敏：GPU UUID 统一替换为 `GPU-REF-00`；主机名、IP、序列号已移除。
+> driver root：宿主机没有 `/usr/bin/nvidia-smi`，可执行文件与 `libnvidia-ml` 位于
+> `/run/nvidia/driver/usr/bin/nvidia-smi` 与
+> `/run/nvidia/driver/usr/lib/x86_64-linux-gnu/`，需设置 `LD_LIBRARY_PATH`。
+
+## `nvidia-smi -L`
+
+```
+GPU 0: NVIDIA GeForce RTX 5070 Ti (UUID: GPU-REF-00)
+```
+
+## `nvidia-smi`（头部，仅保留实际采集到的版本行）
+
+```
+| NVIDIA-SMI 595.91.07              Driver Version: 595.91.07      CUDA Version: 13.2     |
+```
+
+其余表格行（风扇、功耗上限、显存条）随负载变化，未纳入本样本；指标以
+`--query-gpu` 的机器可读输出为准。
+
+## `nvidia-smi --query-gpu=... --format=csv,noheader,nounits`
+
+字段（与适配器的 `smiFieldsAll` 一致）：
+
+```
+index,uuid,name,pci.bus_id,memory.total,memory.used,
+utilization.gpu,utilization.memory,temperature.gpu,temperature.memory,
+power.draw,clocks.sm,clocks.mem,
+ecc.errors.uncorrected.volatile.total,retired_pages.pending,
+pcie.link.gen.current,pcie.link.width.current,
+compute_cap,mig.mode.current,driver_version
+```
+
+真实输出：
+
+```
+0, GPU-REF-00, NVIDIA GeForce RTX 5070 Ti, 00000000:01:00.0, 16303, 4, 0, 0, 38, N/A, 9.40, 180, 405, [N/A], [N/A], 1, 8, 12.0, [N/A], 595.91.07
+```
+
+说明：
+
+- `memory.total=16303` 是 MiB；统一标签 `accelerator.com/memory` 向上取整为 `16GB`，
+  官方兼容标签 `nvidia.com/gpu.memory` 保留 `16303`。
+- `temperature.memory`、ECC、retired、MIG 在本卡为 `N/A`：适配器把这些视为“未测量”
+  （内部 `-1`），不产出对应指标；0 °C / 0 % / 0 错误是真实读数，不会被丢弃。
+- `compute_cap=12.0` → `nvidia.com/gpu.family=blackwell`、
+  `nvidia.com/gpu.compute.major=12`、`compute.minor=0`。
+- `pcie.link.gen.current=1`、`width.current=8` 是当前空闲链路状态；不是卡的能力上限。
+- `display_mode` 在 595.91.07 上返回
+  `[Requested functionality has been deprecated]`，因此 `nvidia.com/gpu.mode`
+  由型号族推断（GeForce/RTX/Quadro/Titan → `graphics`，其余 → `compute`）。
+
+## `/proc/driver/nvidia/gpus/0000:01:00.0/information`
+
+```
+Model: 		 NVIDIA GeForce RTX 5070 Ti
+IRQ:   		 16
+GPU UUID: 	 GPU-REF-00
+Video BIOS: 	 98.03.58.00.dc
+Bus Type: 	 PCIe
+DMA Size: 	 52 bits
+DMA Mask: 	 0xfffffffffffff
+Bus Location: 	 0000:01:00.0
+Device Minor: 	 0
+GPU Firmware: 	 595.91.07
+GPU Excluded:	 No
+```
+
+`Device Minor: 0` 是 `/dev/nvidia0` 的唯一可靠来源；不能用枚举序号代替。
+
+## PCI / 设备节点
+
+```
+0000:01:00.0  vendor=0x10de device=0x2c05 class=0x030000 driver=nvidia   # GPU
+0000:02:00.0  vendor=0x10de device=0x22e9 class=0x040300 driver=         # HDMI audio，不是 GPU
+```
+
+```
+/dev/nvidia0        (char 195:0)
+/dev/nvidiactl      (char 195:255)
+/dev/nvidia-uvm     (char 234:0)
+/dev/nvidia-uvm-tools (char 234:1)
+/dev/nvidia-caps/nvidia-cap1
+/dev/nvidia-caps/nvidia-cap2
+```
+
+## CDI（官方 k8s-device-plugin 生成；toolkit 另有 management spec）
+
+`/var/run/cdi/k8s.device-plugin.nvidia.com-gpu.json` 的关键字段：
+
+```
+kind:    k8s.device-plugin.nvidia.com/gpu
+devices: [{ name: GPU-REF-00, containerEdits.deviceNodes: [/dev/nvidia0] }]
+containerEdits.deviceNodes: /dev/nvidia-modeset, /dev/nvidia-uvm,
+                            /dev/nvidia-uvm-tools, /dev/nvidiactl
+containerEdits.hooks: nvidia-cdi-hook createContainer / createRuntime
+```
+
+适配器生成的合格名为 `k8s.device-plugin.nvidia.com/gpu=GPU-REF-00`，与官方
+`cdi.Interface.QualifiedName(kind, name)` 的格式一致。

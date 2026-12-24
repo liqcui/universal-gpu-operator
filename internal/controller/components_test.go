@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -72,4 +73,59 @@ func TestAgentAndLabelerMountMetaXDriverHostPath(t *testing.T) {
 			t.Errorf("%s DaemonSet does not mount /opt/mxdriver", name)
 		}
 	}
+}
+
+// NVIDIA telemetry and allocation depend on host artifacts that are not in the
+// image: nvidia-smi/libnvidia-ml under the driver root, and the toolkit's CDI
+// specs. A missing mount degrades a working node to procfs-only identity.
+func TestAgentAndLabelerMountNVIDIAHostPaths(t *testing.T) {
+	r := &PolicyReconciler{}
+	res := resolved{
+		namespace:    "accelerator-system",
+		unified:      "accelerator.com/gpu",
+		resourceMode: "native",
+		agentImage:   "agent:test",
+		labelerImage: "labeler:test",
+	}
+	policy := &v1alpha1.AcceleratorClusterPolicy{}
+
+	objs, err := r.renderAgent(context.Background(), policy, res)
+	if err != nil {
+		t.Fatalf("agent render: %v", err)
+	}
+	agent := objs[0].(*appsv1.DaemonSet)
+	for _, want := range []string{"/run/nvidia/driver", "/usr/local/nvidia", "/var/run/cdi", "/etc/cdi"} {
+		if !mounts(agent, want) {
+			t.Errorf("agent DaemonSet does not mount %s", want)
+		}
+	}
+	var cdiArg bool
+	for _, a := range agent.Spec.Template.Spec.Containers[0].Args {
+		if strings.HasPrefix(a, "--cdi-root=") {
+			cdiArg = true
+		}
+	}
+	if !cdiArg {
+		t.Error("agent must be told where CDI specs live")
+	}
+
+	objs, err = r.renderLabeler(context.Background(), policy, res)
+	if err != nil {
+		t.Fatalf("labeler render: %v", err)
+	}
+	labeler := objs[0].(*appsv1.DaemonSet)
+	for _, want := range []string{"/run/nvidia/driver", "/usr/local/nvidia", "/var/run/cdi", "/etc/cdi"} {
+		if !mounts(labeler, want) {
+			t.Errorf("labeler DaemonSet does not mount %s", want)
+		}
+	}
+}
+
+func mounts(ds *appsv1.DaemonSet, path string) bool {
+	for _, v := range ds.Spec.Template.Spec.Volumes {
+		if v.HostPath != nil && v.HostPath.Path == path {
+			return true
+		}
+	}
+	return false
 }

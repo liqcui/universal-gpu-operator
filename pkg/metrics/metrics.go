@@ -203,7 +203,7 @@ func render(s Snapshot) string {
 			header(&b, alias, "DCGM-compatible alias of "+m.Name)
 			seen[alias] = true
 		}
-		metric(&b, alias, m.Value, pairs(dcgmAliasLabels(m.Labels, s.NodeName))...)
+		metric(&b, alias, m.Value, pairs(dcgmAliasLabels(m.Labels, s.NodeName, s.Allocations))...)
 	}
 
 	// Node-level DCGM/ACK-compatible counts.
@@ -228,9 +228,11 @@ func render(s Snapshot) string {
 }
 
 // dcgmAliasLabels adds the label names official DCGM/ACK dashboards group by:
-// gpu (index), UUID, modelName and hostname. The unified labels stay present.
-func dcgmAliasLabels(l map[string]string, nodeName string) map[string]string {
-	out := make(map[string]string, len(l)+4)
+// gpu (index), UUID, modelName, hostname, pci_bus_id (when the adapter supplies
+// it) and, for an allocated device, pod/namespace/container. The unified labels
+// stay present.
+func dcgmAliasLabels(l map[string]string, nodeName string, allocations map[string]PodRef) map[string]string {
+	out := make(map[string]string, len(l)+7)
 	for k, v := range l {
 		out[k] = v
 	}
@@ -251,6 +253,23 @@ func dcgmAliasLabels(l map[string]string, nodeName string) map[string]string {
 	}
 	if nodeName != "" {
 		out["hostname"] = nodeName
+	}
+	// Pod attribution is what makes the DCGM dashboards usable: without it a
+	// node-level utilization graph cannot say which workload owns the card.
+	// Allocations are keyed by the device ID this operator advertised
+	// ("<vendor>:<uuid>"), and the agent stamps "vendor" on every sample.
+	if vendor, uuid := l["vendor"], l["uuid"]; vendor != "" && uuid != "" {
+		if ref, ok := allocations[vendor+":"+uuid]; ok {
+			if ref.Pod != "" {
+				out["pod"] = ref.Pod
+			}
+			if ref.Namespace != "" {
+				out["namespace"] = ref.Namespace
+			}
+			if ref.Container != "" {
+				out["container"] = ref.Container
+			}
+		}
 	}
 	return out
 }
@@ -274,7 +293,7 @@ func emitMemoryAliases(b *strings.Builder, s Snapshot, seen map[string]bool) {
 		key := labelKey(m.Labels)
 		r := recs[key]
 		if r == nil {
-			r = &rec{labels: dcgmAliasLabels(m.Labels, s.NodeName)}
+			r = &rec{labels: dcgmAliasLabels(m.Labels, s.NodeName, s.Allocations)}
 			recs[key] = r
 			order = append(order, key)
 		}

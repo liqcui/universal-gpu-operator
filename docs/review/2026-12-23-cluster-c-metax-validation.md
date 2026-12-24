@@ -14,7 +14,7 @@
 
 ## 1. 结论
 
-**通过。** MetaX 节点已加入 cluster-c（`cluster.conf` 中 worker `10.29.1.71`，官方
+**通过。** MetaX 节点已加入 cluster-c（`cluster.conf` 中 worker `<metaX-worker-IP>`，官方
 `metax-operator` 已就绪）。验证期间曾暂停官方 `metax-gpu-device`/`metax-gpu-label`
 （desired=0，不提供 `metax-tech.com/gpu` 容量，也不写标签），只保留官方
 `metax-container-runtime`/`metax-maca` 作为节点 MACA 运行时的前置组件，由
@@ -240,7 +240,7 @@ metax-tech.com/runtime.ready=true
 | Profile | `devices=8, vendors[0].id=metax, ready=true, driver.version=3.100.2, warnings=[]`；8 卡 UUID/BDF/NUMA 与 `mx-smi -L`、sysfs `numa_node` 一致 |
 | Node Condition | `AcceleratorReady=True / Ready` |
 | 指标（GPU0，最终周期） | `accelerator_memory_total_bytes=6.8719476736e+10`（65536 MiB）、`memory_used_bytes=6.2340988928e+10`（59453 MiB）、`utilization_percent=0`、`temperature_celsius=46`、`power_watts=121.434`、`gpu_clock_mhz=1371`、`memory_clock_mhz=1800`、`pcie_link_width=16`、`pcie_link_gen=5`、`ecc_uncorrected_total=0`；每类各 8/8 设备 |
-| Prometheus | `up{job="accelerator-metrics",instance="10.233.89.34:9403"}=1`；`DCGM_FI_DEV_FB_USED{vendor="metax"}` 返回 8 条序列（device 0 = 59453） |
+| Prometheus | `up{job="accelerator-metrics",instance="<node-IP>:9403"}=1`；`DCGM_FI_DEV_FB_USED{vendor="metax"}` 返回 8 条序列（device 0 = 59453） |
 | 冒烟 Pod | 申请 `metax-tech.com/gpu:1`，输出 `/dev/dri/card4`、`/dev/dri/renderD131`、`/dev/mxcd`，`MACA_PATH=/opt/maca` 校验通过，`metax-ok` |
 | 分配 Pod / PodResources | `alloc-metax` Running 时 `accelerator_allocated_devices=2`（含完成的 smoke Pod）、`accelerator_device_allocated{namespace="accelerator-system",pod="alloc-metax",container="app",device="4"}=1`、`allocated_num_devices=2`；清理测试 Pod 后回到 `allocated_devices=0`、`free_devices=8` |
 | Validator Job | 镜像使用 cluster-c 内置 `busybox:1.36` 时 Job Complete，Policy `validator=Ready / ValidationSucceeded`，日志可见 `/dev/mxcd`；验证后已清理 Job 并保持 validator=Ignored |

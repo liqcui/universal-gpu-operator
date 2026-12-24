@@ -178,6 +178,17 @@ type Device struct {
 	// NVIDIA_VISIBLE_DEVICES). Merged with operator-level settings.
 	Envs map[string]string `json:"envs,omitempty"`
 
+	// CDI lists vendor-qualified CDI device names (e.g.
+	// "k8s.device-plugin.nvidia.com/gpu=GPU-...") that describe everything the
+	// container needs. When set, the device plugin returns them through the
+	// device-plugin CDI field and must not also inject raw device nodes or env:
+	// the CDI spec owns the mounts, hooks and environment.
+	//
+	// This is how NVIDIA works on clusters whose containerd runs the default
+	// runc runtime with CDI enabled (the toolkit writes specs to /var/run/cdi)
+	// rather than an nvidia runtime hook.
+	CDI []string `json:"cdi,omitempty"`
+
 	Capabilities Capabilities      `json:"capabilities"`
 	Labels       map[string]string `json:"labels,omitempty"`
 }
@@ -263,6 +274,11 @@ type EnumerateInput struct {
 	ProcRoot  string
 	// SMIPath is empty unless the agent was told where the vendor SDK lives.
 	SMIPath string
+	// CDIRoot is where the container runtime looks for CDI specs
+	// (/var/run/cdi in the kubelet/containerd default configuration). Adapters
+	// that can describe allocation through CDI read it here; empty disables the
+	// CDI path and leaves raw device-node injection as the only option.
+	CDIRoot string
 }
 
 // DriverProvider validates (and optionally installs) the host driver.

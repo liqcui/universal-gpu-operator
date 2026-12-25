@@ -414,7 +414,11 @@ func (a *Adapter) Labels(devices []vendors.Device) map[string]string {
 	out["nvidia.com/gpu.replicas"] = "1"
 	out["nvidia.com/gpu.sharing-strategy"] = "none"
 	out["nvidia.com/vgpu.present"] = "false"
-	out["nvidia.com/mig.strategy"] = "single"
+	// nvidia.com/mig.strategy is deliberately NOT emitted. It is a
+	// MIG-manager/device-plugin configuration value (--mig-strategy single|mixed),
+	// not a hardware fact, and this build has no MIG manager. An earlier version
+	// hardcoded "single", so a card that reports mig.capable=false still carried a
+	// MIG strategy label — a claim nothing in this operator could back.
 
 	if v := vendors.DominantLabel(devices, factProduct); v != "" {
 		out["nvidia.com/gpu.product"] = gfdSanitize(v)

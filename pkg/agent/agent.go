@@ -482,11 +482,12 @@ func (a *Agent) publish(ctx context.Context, snap *discovery.Snapshot, states []
 	}
 }
 
-// patchCondition publishes AcceleratorReady and returns the node's labels as read
-// during that call (nil when the condition is not managed by this process).
-func (a *Agent) patchCondition(ctx context.Context, states []VendorState, devices []vendors.Device) map[string]string {
+// patchCondition publishes AcceleratorReady and returns the node's live metadata as
+// read during that call, so the label writer can correct drift and retract retired
+// keys without a second API call.
+func (a *Agent) patchCondition(ctx context.Context, states []VendorState, devices []vendors.Device) labeler.Observed {
 	if a.k8s == nil || !a.cfg.PatchCondition {
-		return nil
+		return labeler.Observed{}
 	}
 
 	status := corev1.ConditionFalse
@@ -515,11 +516,11 @@ func (a *Agent) patchCondition(ctx context.Context, states []VendorState, device
 		status, reason, message = corev1.ConditionTrue, "Ready", ""
 	}
 
-	labels, err := labeler.PatchCondition(ctx, a.k8s, a.cfg.NodeName, status, reason, message)
+	labels, managed, err := labeler.PatchCondition(ctx, a.k8s, a.cfg.NodeName, status, reason, message)
 	if err != nil {
 		klog.V(3).Infof("patch condition: %v", err)
 	}
-	return labels
+	return labeler.ObservedFrom(labels, managed)
 }
 
 func allVendorsReady(states []VendorState) bool {

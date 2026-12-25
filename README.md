@@ -144,11 +144,15 @@ webhook / agent / extender 从注册表读取。接新卡不需要改核心代�
 
 **每个节点、每个周期都返回同一组键**：JSON merge patch 只改动它显式命名的键，"不再成立"必须写成 `false`/`""`，不能靠省略。省略就是残留。
 
+写过的键记录在节点注解 `accelerator.com/managed-labels` 上，因此**跨版本升级也能撤回**：
+某个键不再产出时（例如适配器停止推断 `nvidia.com/mig.strategy`），新进程会把它从节点上删除，
+而不是留下一个永远无人认领的旧标签；只撤回自己记录过的键，别的组件写的同名键不受影响。
+
 **厂商生态标签**由各适配器的 `Labels()` 追加并与统一标签同轮写入（值走同一套标签值脱敏规则）：
 
 | 厂商 | 标签 |
 |---|---|
-| NVIDIA | `nvidia.com/gpu.{present,count,product,memory,family,compute.major,compute.minor,mode,replicas,sharing-strategy}`、`nvidia.com/mig.{capable,strategy}`、`nvidia.com/vgpu.present`、`nvidia.com/cuda.{driver-version,driver,runtime-version,runtime}.*`、`nvidia.com/gpu.machine`（与官方 GPU Feature Discovery 对齐；`gpu.deploy.*`、`gfd.timestamp`、`gpu-driver-upgrade-state` 描述官方组件自身状态，不代写） |
+| NVIDIA | `nvidia.com/gpu.{present,count,product,memory,family,compute.major,compute.minor,mode,replicas,sharing-strategy}`、`nvidia.com/mig.capable`、`nvidia.com/vgpu.present`、`nvidia.com/cuda.{driver-version,driver,runtime-version,runtime}.*`、`nvidia.com/gpu.machine`（与官方 GPU Feature Discovery 对齐；`gpu.deploy.*`、`gfd.timestamp`、`gpu-driver-upgrade-state` 描述官方组件自身状态，`mig.strategy` 属于 MIG manager 的配置值而非硬件事实，均不代写） |
 | AMD | `amd.com/gpu.{product-name,device-id,vram,driver-version,family,cu-count,simd-count}`、`beta.amd.com/gpu.*` 镜像、`feature.node.kubernetes.io/amd-gpu=true`（与官方 ROCm node-labeller 对齐；产品名用内嵌 libdrm `amdgpu.ids`） |
 | 平头哥 | `thead.com/ppu.present=true`、`board-type=ZW-M890P`（装机器/官方约定）；`ppu.alibabacloud.com/{device,vendor}` 与 `ppu.alibabacloud.com/gpu.{installed,count,product,board,family,memory,mode,ready,driver.major,driver.minor,driver.patch}`（参考 `t-head-gpu-operator`）；`ppu.example.com/{vendor,model,memory,driver-version}` 兼容镜像 |
 | 沐曦 | `metax-tech.com/gpu.{installed,product,memory,family,driver.major,driver.minor,driver.patch}`（与官方 `metax-gpu-label` 对齐；`sriov`/`maca.ready`/`runtime.ready` 描述官方运行时组件，不代写） |

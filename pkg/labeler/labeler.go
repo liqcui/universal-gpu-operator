@@ -167,6 +167,25 @@ type Patcher struct {
 	NodeName string
 	last     map[string]string
 	lastAt   time.Time
+	// owned is the key set this operator wrote, as recovered from the node
+	// annotation. p.last alone is process memory: after a restart or an upgrade it
+	// is empty, so a label written by an older release was never retracted — a card
+	// that stopped reporting nvidia.com/mig.strategy kept it forever.
+	owned map[string]string
+}
+
+// Observed is live node state when the caller already has it. Labels drive drift
+// correction; ManagedKeys is the ownership annotation, so a key recorded by an
+// older release (or edited by someone) is retracted instead of lingering.
+type Observed struct {
+	Labels      map[string]string
+	ManagedKeys []string
+	Valid       bool
+}
+
+// ObservedFrom builds an observation from a node's metadata.
+func ObservedFrom(labels map[string]string, managedAnnotation string) Observed {
+	return Observed{Labels: labels, ManagedKeys: splitKeys(managedAnnotation), Valid: labels != nil}
 }
 
 // Sync patches the node when the computed labels changed.
@@ -177,14 +196,42 @@ type Patcher struct {
 // operator or a human deleting one of our keys is repaired on the next cycle
 // (~15s) instead of up to five minutes later, and it costs no extra API call.
 // A nil map means "no observation available, trust the cache".
-func (p *Patcher) Sync(ctx context.Context, in Input, observed map[string]string) error {
+func (p *Patcher) Sync(ctx context.Context, in Input, observed Observed) error {
 	next := Compute(in)
-	if !p.needsWrite(next, observed) {
+	if !observed.Valid && p.Client != nil {
+		// The labeler role has no other reason to read the node, so this is the
+		// one GET per cycle that lets it see drift at all (the agent role gets the
+		// same data for free from its condition patch).
+		if node, err := p.Client.CoreV1().Nodes().Get(ctx, p.NodeName, metav1.GetOptions{}); err == nil {
+			observed = ObservedFrom(node.Labels, node.Annotations[ManagedLabelsAnnotation])
+		}
+	}
+	owned := p.owned
+	if observed.Valid {
+		owned = map[string]string{}
+		for _, k := range observed.ManagedKeys {
+			owned[k] = ""
+		}
+	}
+	if !p.needsWrite(next, observed, owned) {
 		return nil
 	}
 
+	// Retract what we used to write and no longer do. Ownership is the union of
+	// this process's cache and the annotation, so keys retired by an earlier
+	// release are removed too — never keys another component owns.
+	prev := map[string]string{}
+	for k := range owned {
+		prev[k] = ""
+	}
+	for k := range p.last {
+		prev[k] = ""
+	}
 	body, err := json.Marshal(map[string]interface{}{
-		"metadata": map[string]interface{}{"labels": patchBody(p.last, next)},
+		"metadata": map[string]interface{}{
+			"labels":      patchBody(prev, next),
+			"annotations": map[string]string{ManagedLabelsAnnotation: joinKeys(next)},
+		},
 	})
 	if err != nil {
 		return err
@@ -193,19 +240,50 @@ func (p *Patcher) Sync(ctx context.Context, in Input, observed map[string]string
 		return fmt.Errorf("patch node labels: %w", err)
 	}
 	p.last = next
+	p.owned = next
 	p.lastAt = time.Now()
 	return nil
 }
 
+// ManagedLabelsAnnotation records which node label keys this operator wrote, so a
+// later release can retract keys it no longer produces. Without it, removing a
+// label from a vendor adapter leaves the old key on every node forever.
+const ManagedLabelsAnnotation = "accelerator.com/managed-labels"
+
+func joinKeys(m map[string]string) string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return strings.Join(keys, ",")
+}
+
+func splitKeys(s string) []string {
+	out := make([]string, 0, 8)
+	for _, k := range strings.Split(s, ",") {
+		if k = strings.TrimSpace(k); k != "" {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
 // needsWrite decides between "nothing moved, stay quiet" and "patch now".
-func (p *Patcher) needsWrite(next, observed map[string]string) bool {
+func (p *Patcher) needsWrite(next map[string]string, observed Observed, owned map[string]string) bool {
 	if p.last == nil {
 		return true // first run
 	}
 	if !equal(p.last, next) {
 		return true // the node's facts changed
 	}
-	if observed != nil && !containsAll(observed, next) {
+	if !keySetEqual(owned, next) {
+		// The ownership record disagrees with what we produce now: an older release
+		// wrote keys we no longer emit, or the annotation was edited. Either way
+		// there is something to retract.
+		return true
+	}
+	if observed.Valid && !containsAll(observed.Labels, next) {
 		// Someone deleted or changed one of the labels we own. The cache says we
 		// already wrote it; the node says otherwise. The node wins.
 		return true
@@ -219,6 +297,20 @@ func (p *Patcher) needsWrite(next, observed map[string]string) bool {
 func containsAll(have, want map[string]string) bool {
 	for k, v := range want {
 		if got, ok := have[k]; !ok || got != v {
+			return false
+		}
+	}
+	return true
+}
+
+// keySetEqual compares keys only: ownership is recorded per key, the value in the
+// record is a placeholder.
+func keySetEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if _, ok := b[k]; !ok {
 			return false
 		}
 	}
@@ -251,12 +343,13 @@ func patchBody(prev, next map[string]string) map[string]interface{} {
 //
 // Returning the labels is what lets the caller do drift detection for free: this
 // function already fetches the node, so nobody has to fetch it a second time.
-func PatchCondition(ctx context.Context, client kubernetes.Interface, nodeName string, status corev1.ConditionStatus, reason, message string) (map[string]string, error) {
+func PatchCondition(ctx context.Context, client kubernetes.Interface, nodeName string, status corev1.ConditionStatus, reason, message string) (map[string]string, string, error) {
 	node, err := client.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	labels := node.Labels
+	managed := node.Annotations[ManagedLabelsAnnotation]
 
 	now := metav1.Now()
 	cond := corev1.NodeCondition{
@@ -276,18 +369,18 @@ func PatchCondition(ctx context.Context, client kubernetes.Interface, nodeName s
 			// Nothing changed but the heartbeat. Rewriting the whole node status
 			// every cycle is the cheapest way to get 409 conflicts with kubelet,
 			// which owns this object.
-			return labels, nil
+			return labels, managed, nil
 		}
 		if existing.Status == cond.Status {
 			cond.LastTransitionTime = existing.LastTransitionTime
 		}
 		node.Status.Conditions[i] = cond
 		_, err := client.CoreV1().Nodes().UpdateStatus(ctx, node, metav1.UpdateOptions{})
-		return labels, err
+		return labels, managed, err
 	}
 	node.Status.Conditions = append(node.Status.Conditions, cond)
 	_, err = client.CoreV1().Nodes().UpdateStatus(ctx, node, metav1.UpdateOptions{})
-	return labels, err
+	return labels, managed, err
 }
 
 func dominantVendor(m map[vendors.ID]int) vendors.ID {

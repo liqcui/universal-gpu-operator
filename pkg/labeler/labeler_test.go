@@ -1,8 +1,17 @@
 package labeler
 
 import (
+	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/liqcui/universal-gpu-operator/pkg/resource"
 	"github.com/liqcui/universal-gpu-operator/pkg/vendors"
@@ -196,37 +205,47 @@ func TestNeedsWriteCorrectsDriftFromObservedLabels(t *testing.T) {
 		resource.LabelCount:  "2",
 	}
 	p := &Patcher{last: next, lastAt: time.Now()} // just wrote, cache is fresh
+	owned := map[string]string{resource.LabelVendor: "", resource.LabelCount: ""}
 
-	if p.needsWrite(next, next) {
+	if p.needsWrite(next, Observed{Labels: next, Valid: true}, owned) {
 		t.Fatal("nothing changed and observed matches: must not write")
 	}
 
 	// Observed is missing one of our keys (someone deleted it).
 	drifted := map[string]string{resource.LabelVendor: "nvidia"}
-	if !p.needsWrite(next, drifted) {
+	if !p.needsWrite(next, Observed{Labels: drifted, Valid: true}, owned) {
 		t.Fatal("a deleted label must be re-written immediately, not after five minutes")
 	}
 
 	// Observed has a different value (someone changed it).
 	stale := map[string]string{resource.LabelVendor: "theader", resource.LabelCount: "2"}
-	if !p.needsWrite(next, stale) {
+	if !p.needsWrite(next, Observed{Labels: stale, Valid: true}, owned) {
 		t.Fatal("a changed label must be re-written immediately")
+	}
+
+	// The ownership record mentions a key we no longer produce: something has to be
+	// retracted, even though the computed labels and the node agree.
+	retiring := map[string]string{
+		resource.LabelVendor: "", resource.LabelCount: "", "nvidia.com/mig.strategy": "",
+	}
+	if !p.needsWrite(next, Observed{Valid: true}, retiring) {
+		t.Fatal("a retired key in the ownership record must trigger a write")
 	}
 
 	// No observation available: fall back to the timer.
 	fresh := &Patcher{last: next, lastAt: time.Now()}
-	if fresh.needsWrite(next, nil) {
+	if fresh.needsWrite(next, Observed{}, owned) {
 		t.Fatal("with no observation, a fresh write must not be repeated")
 	}
 	old := &Patcher{last: next, lastAt: time.Now().Add(-6 * time.Minute)}
-	if !old.needsWrite(next, nil) {
+	if !old.needsWrite(next, Observed{}, owned) {
 		t.Fatal("the periodic replay must still happen")
 	}
 }
 
 func TestNeedsWriteOnFirstRun(t *testing.T) {
 	p := &Patcher{}
-	if !p.needsWrite(Compute(Input{}), nil) {
+	if !p.needsWrite(Compute(Input{}), Observed{}, nil) {
 		t.Fatal("the first run must always write")
 	}
 }
@@ -241,5 +260,78 @@ func TestContainsAll(t *testing.T) {
 	}
 	if containsAll(have, map[string]string{"a": "9"}) {
 		t.Error("different value must not match")
+	}
+}
+
+// A label retired by a later release must be retracted from nodes an older release
+// touched. p.last is process memory and proves nothing after a restart, so the
+// ownership annotation is what makes this work across upgrades.
+func TestSyncRetractsKeysRetiredByAPreviousRelease(t *testing.T) {
+	retired := "nvidia.com/mig.strategy"
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Name: "n1",
+		Labels: map[string]string{
+			retired:               "single", // written by the older release
+			"example.com/foreign": "keep-me",
+		},
+		Annotations: map[string]string{
+			ManagedLabelsAnnotation: retired + "," + resource.LabelDevice,
+		},
+	}}
+	cs := fake.NewSimpleClientset(node)
+	var patch []byte
+	cs.PrependReactor("patch", "nodes", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		patch = a.(k8stesting.PatchAction).GetPatch()
+		return true, node, nil
+	})
+
+	p := &Patcher{Client: cs, NodeName: "n1"}
+	in := Input{
+		Devices:     []vendors.Device{card(vendors.NVIDIA, "GPU-1", 0, vendors.HealthHealthy)},
+		Detected:    []vendors.ID{vendors.NVIDIA},
+		VendorReady: map[vendors.ID]bool{vendors.NVIDIA: true},
+	}
+	obs := ObservedFrom(node.Labels, node.Annotations[ManagedLabelsAnnotation])
+	if err := p.Sync(context.Background(), in, obs); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+
+	var body struct {
+		Metadata struct {
+			Labels      map[string]*string `json:"labels"`
+			Annotations map[string]string  `json:"annotations"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal(patch, &body); err != nil {
+		t.Fatalf("patch is not JSON: %v (%s)", err, patch)
+	}
+	v, ok := body.Metadata.Labels[retired]
+	if !ok || v != nil {
+		t.Fatalf("retired key %q must be nulled in the patch, got present=%v value=%v", retired, ok, v)
+	}
+	if _, ok := body.Metadata.Labels["example.com/foreign"]; ok {
+		t.Error("a label this operator never wrote must not appear in the patch")
+	}
+	if got := body.Metadata.Annotations[ManagedLabelsAnnotation]; got == "" || strings.Contains(got, retired) {
+		t.Errorf("annotation must list only the current keys, got %q", got)
+	}
+	if got := body.Metadata.Labels[resource.LabelVendor]; got == nil || *got != "nvidia" {
+		t.Errorf("vendor label must still be written, got %v", got)
+	}
+}
+
+func TestJoinSplitKeys(t *testing.T) {
+	m := map[string]string{"b": "1", "a": "2", resource.LabelVendor: "nvidia"}
+	joined := joinKeys(m)
+	want := "a,accelerator.com/vendor,b" // sorted, so a stable annotation value
+	if joined != want {
+		t.Errorf("joinKeys = %q, want %q", joined, want)
+	}
+	back := splitKeys(joined + ", ,")
+	if len(back) != len(m) {
+		t.Errorf("round trip lost keys: %v -> %v", m, back)
+	}
+	if len(splitKeys("")) != 0 {
+		t.Error("empty annotation must yield no keys")
 	}
 }

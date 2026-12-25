@@ -211,7 +211,17 @@ discover 发现 7 张（原 8 张）
 
 这两个 flag 存在的理由和 `--driver-min-version` 一样：**策略里的开关必须与 agent 的实际行为一致**，否则就是又一个"声明了但不生效"的字段（见评审报告）。
 
-### 8.2 缺少 NFD 时的降级
+### 8.2 标签所有权与升级时的撤回
+
+节点上的 `accelerator.com/managed-labels` 注解记录**本 Operator 写过哪些标签键**（排序后的逗号列表）：
+
+- 停止产出某个键（适配器改版、`nvidia.com/mig.strategy` 这类被删除的推断标签）后，下一次 patch 会把它写成 `null`，即使写它的进程早已重启；
+- 没有这份记录，`Patcher.last` 只是进程内存：升级后旧版本的键无人认领，**永久残留**在节点上，选择器会继续按它匹配；
+- 只撤回记录里的键，别的组件（NFD/GFD/MIG manager）写的同名键不会被误删。
+
+代价是每个 labeler 进程启动时多一次 `GET node`（此后只靠 watch/周期）。
+
+### 8.3 缺少 NFD 时的降级
 
 `nodeFeature` 依赖 `nodefeaturerules.nfd.k8s-sigs.io`。CRD 不存在时该组件报 `Ignored / NFDNotInstalled`
 （并提示 `deploy/nfd/README.md`），**而不是 `Error`**：`devicePlugin` 依赖 `nodeFeature` 的状态，

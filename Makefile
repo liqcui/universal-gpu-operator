@@ -22,8 +22,24 @@ all: verify build
 
 ## verify: the gate. fmt + vet + test + build + the layering assertion.
 .PHONY: verify
-verify: fmt vet test build vendor-coverage
+verify: fmt vet test build vendor-coverage verify-scripts
 	@echo "verify: ok"
+
+# The shell scripts are the delivery mechanism for the e2e suite, and they are the
+# one thing Go tooling cannot check. A committed script that cannot be parsed (or a
+# blob that arrives with NUL padding from a partial write on a shared filesystem)
+# fails in a way that looks like a broken product, so check both here:
+#   - bash -n          : the script parses at all;
+#   - no NUL bytes     : the file on disk is the file we think it is.
+.PHONY: verify-scripts
+verify-scripts:
+	@for f in $$(git ls-files '*.sh'); do \
+		bash -n "$$f" || { echo "syntax error in $$f"; exit 1; }; \
+		if [ "$$(wc -c < "$$f")" != "$$(tr -d '\000' < "$$f" | wc -c)" ]; then \
+			echo "$$f contains NUL bytes (partial write?)"; exit 1; \
+		fi; \
+	done; \
+	echo "verify-scripts: ok ($$(git ls-files '*.sh' | wc -l) scripts parse, no NUL)"
 
 .PHONY: fmt
 fmt:

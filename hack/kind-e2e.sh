@@ -677,6 +677,9 @@ else
 		'[ -n "$(k get node "$gpu_node" -o jsonpath="{.status.allocatable.nvidia\.com/gpu}")" ]'
 
 	cap=$(rnode '{.status.allocatable.nvidia\.com/gpu}')
+	# An empty value must fail here rather than make the comparisons below pass
+	# vacuously ('' == '' is not evidence of anything).
+	assert_ne "$cap" "" "the node advertises a capacity number"
 	if [ -n "${GPU_COUNT_EXPLICIT:-}" ]; then
 		assert_eq "$cap" "$GPU_COUNT_EXPLICIT" "capacity equals the expected card count"
 	fi
@@ -689,8 +692,10 @@ else
 	driver=$(rnode '{.metadata.labels.accelerator\.com/driver-version}')
 	assert_ne "$model" "" "the model label is populated from the real driver"
 	assert_ne "$driver" "" "the driver version label is populated"
-	assert_eq "$(rnode '{.metadata.labels.nvidia\.com/gpu\.product}')" "${model//_/-}" \
-		"the GFD-compatible product label matches the unified model"
+	if [ -n "$model" ]; then
+		assert_eq "$(rnode '{.metadata.labels.nvidia\.com/gpu\.product}')" "${model//_/-}" \
+			"the GFD-compatible product label matches the unified model"
+	fi
 	if [ -n "${GPU_MODEL:-}" ]; then
 		assert_eq "$model" "${GPU_MODEL// /_}" "the model label equals GPU_MODEL"
 	fi
@@ -711,8 +716,10 @@ else
 	done
 	kill "$pf" 2>/dev/null
 	wait "$pf" 2>/dev/null
-	assert_contains "$(cat /tmp/kind-e2e-metrics.txt 2>/dev/null)" "accelerator_devices_total ${cap}" \
-		"metrics report ${cap} devices"
+	if [ -n "$cap" ]; then
+		assert_contains "$(cat /tmp/kind-e2e-metrics.txt 2>/dev/null)" "accelerator_devices_total ${cap}" \
+			"metrics report ${cap} devices"
+	fi
 
 	# External truth #1: a CUDA image asking for one card, running nvidia-smi.
 	k -n "$NS" delete pod e2e-real-smoke --ignore-not-found >/dev/null 2>&1

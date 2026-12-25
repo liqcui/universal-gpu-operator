@@ -311,6 +311,31 @@ make image push
 make offline-bundle  # 单 tar + sha256，适合离线转运
 ```
 
+### 8.1 一条命令的端到端验证（kind）
+
+```bash
+hack/kind-e2e.sh                          # 建集群 → 装 NFD → 装 operator → 57 条断言 → 删集群
+KEEP=1 hack/kind-e2e.sh                   # 保留集群以便排查
+MIRRORS=daocloud hack/kind-e2e.sh         # 节点镜像走 daocloud（可直连时省略）
+GPU_MODEL="NVIDIA A100-SXM4-80GB" GPU_COUNT=2 hack/kind-e2e.sh
+```
+
+脚本从**空 Docker** 开始：创建 kind 集群、用仓库里的 `Dockerfile.operator`/`Dockerfile.agent`
+构建镜像、先在**没有 NFD** 的集群上装 operator（验证降级而不是死锁）、再装真实 NFD、写入
+模拟的 PCI/procfs//dev 事实、最后按三个阶段断言：工作负载链路、三个开关（labeler 接管/漂移纠正、
+runtime 放行、运行时收回）、NFD 配置合并（含幂等与"保留管理员配置"）。
+
+硬件是唯一被模拟的部分：容器里没有 GPU，所以 PCI 属性、`/proc/driver/nvidia/gpus/*`、
+`/dev/nvidia*` 与一个 stub `nvidia-container-toolkit` 写进 kind 节点；kubelet、设备插件注册、
+调度、Allocate、NFD、标签、指标全部是真实组件。
+
+脚本自带两个环境门禁，因为它们在真实主机上会把现象伪装成产品 bug：
+
+- **`fs.inotify.max_user_instances`** 被其它负载耗尽时，kube-proxy 报的是
+  `too many open files`，随后所有 Service（包括 apiserver）不通，operator 永远写不出状态；
+- **宿主的 `HTTP_PROXY` 指向 127.0.0.1** 时，kind 节点继承它但那个地址在节点网络里不可达，
+  所有镜像拉取失败；脚本会在创建节点时剥离它。
+
 **当前状态（如实说明）**：代码已用 Go 1.24 编译、vet、测试通过（`go.sum` 已提交，构建可复现；`go.mod` 目标版本仍为 1.22）。
 版本 **v0.4**（本地构建；本轮未推送镜像，最近已推送版本为 v0.3）。
 

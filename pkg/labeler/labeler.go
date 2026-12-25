@@ -170,9 +170,16 @@ type Patcher struct {
 }
 
 // Sync patches the node when the computed labels changed.
-func (p *Patcher) Sync(ctx context.Context, in Input) error {
+//
+// observed is the node's current label set when the caller already has it (the
+// agent fetches the node anyway to maintain its condition). Passing it turns the
+// five-minute replay from "the only drift correction" into "a backstop": an
+// operator or a human deleting one of our keys is repaired on the next cycle
+// (~15s) instead of up to five minutes later, and it costs no extra API call.
+// A nil map means "no observation available, trust the cache".
+func (p *Patcher) Sync(ctx context.Context, in Input, observed map[string]string) error {
 	next := Compute(in)
-	if p.last != nil && equal(p.last, next) && time.Since(p.lastAt) < 5*time.Minute {
+	if !p.needsWrite(next, observed) {
 		return nil
 	}
 
@@ -188,6 +195,34 @@ func (p *Patcher) Sync(ctx context.Context, in Input) error {
 	p.last = next
 	p.lastAt = time.Now()
 	return nil
+}
+
+// needsWrite decides between "nothing moved, stay quiet" and "patch now".
+func (p *Patcher) needsWrite(next, observed map[string]string) bool {
+	if p.last == nil {
+		return true // first run
+	}
+	if !equal(p.last, next) {
+		return true // the node's facts changed
+	}
+	if observed != nil && !containsAll(observed, next) {
+		// Someone deleted or changed one of the labels we own. The cache says we
+		// already wrote it; the node says otherwise. The node wins.
+		return true
+	}
+	// Everything matches, but replay periodically: a merge patch that succeeded
+	// once is not a guarantee that it is still there.
+	return time.Since(p.lastAt) >= 5*time.Minute
+}
+
+// containsAll reports whether every key/value in want is present in have.
+func containsAll(have, want map[string]string) bool {
+	for k, v := range want {
+		if got, ok := have[k]; !ok || got != v {
+			return false
+		}
+	}
+	return true
 }
 
 // patchBody builds the label map for a JSON merge patch.
@@ -208,15 +243,20 @@ func patchBody(prev, next map[string]string) map[string]interface{} {
 	return out
 }
 
-// PatchCondition publishes the AcceleratorReady node condition.
+// PatchCondition publishes the AcceleratorReady node condition and returns the
+// node's labels as they were read in the same call.
 //
 // No hardware is ConditionUnknown, not False: a fleet-wide "how many nodes are
 // broken" alert must not count every ordinary CPU node.
-func PatchCondition(ctx context.Context, client kubernetes.Interface, nodeName string, status corev1.ConditionStatus, reason, message string) error {
+//
+// Returning the labels is what lets the caller do drift detection for free: this
+// function already fetches the node, so nobody has to fetch it a second time.
+func PatchCondition(ctx context.Context, client kubernetes.Interface, nodeName string, status corev1.ConditionStatus, reason, message string) (map[string]string, error) {
 	node, err := client.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 	if err != nil {
-		return err
+		return nil, err
 	}
+	labels := node.Labels
 
 	now := metav1.Now()
 	cond := corev1.NodeCondition{
@@ -236,18 +276,18 @@ func PatchCondition(ctx context.Context, client kubernetes.Interface, nodeName s
 			// Nothing changed but the heartbeat. Rewriting the whole node status
 			// every cycle is the cheapest way to get 409 conflicts with kubelet,
 			// which owns this object.
-			return nil
+			return labels, nil
 		}
 		if existing.Status == cond.Status {
 			cond.LastTransitionTime = existing.LastTransitionTime
 		}
 		node.Status.Conditions[i] = cond
 		_, err := client.CoreV1().Nodes().UpdateStatus(ctx, node, metav1.UpdateOptions{})
-		return err
+		return labels, err
 	}
 	node.Status.Conditions = append(node.Status.Conditions, cond)
 	_, err = client.CoreV1().Nodes().UpdateStatus(ctx, node, metav1.UpdateOptions{})
-	return err
+	return labels, err
 }
 
 func dominantVendor(m map[vendors.ID]int) vendors.ID {

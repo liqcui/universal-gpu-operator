@@ -168,6 +168,12 @@ func (r *PolicyReconciler) renderNothing(context.Context, *v1alpha1.AcceleratorC
 }
 
 func (r *PolicyReconciler) renderNodeFeature(ctx context.Context, p *v1alpha1.AcceleratorClusterPolicy, res resolved) ([]client.Object, error) {
+	if !r.nfdInstalled() {
+		// Rendering a NodeFeatureRule into a cluster without its CRD only produces
+		// an ApplyFailed error, which then blocks devicePlugin through the
+		// dependency gate. Skip instead; statusNodeFeature explains why.
+		return nil, nil
+	}
 	whitelist := "03"
 	conf := fmt.Sprintf(`core:
   sleepInterval: 30s
@@ -244,6 +250,13 @@ sources:
 
 func (r *PolicyReconciler) statusNodeFeature(ctx context.Context, p *v1alpha1.AcceleratorClusterPolicy, res resolved) (v1alpha1.ComponentStatus, error) {
 	// NFD is a cluster service the operator does not own; it only feeds config.
+	if !r.nfdInstalled() {
+		// Ignored, not NotReady: nothing this operator does can install NFD, and a
+		// NotReady state here blocks every dependent component (devicePlugin), so a
+		// cluster without NFD would never get a device plugin or a single label.
+		return status("nodeFeature", v1alpha1.StateIgnored, "NFDNotInstalled",
+			"NodeFeatureRule CRD (nfd.k8s-sigs.io/v1alpha1) is not installed; labels must come from NFD or be set manually (see deploy/nfd/README.md)"), nil
+	}
 	rule := &unstructured.Unstructured{}
 	rule.SetGroupVersionKind(schema.GroupVersionKind{Group: "nfd.k8s-sigs.io", Version: "v1alpha1", Kind: "NodeFeatureRule"})
 	if err := r.Get(ctx, client.ObjectKey{Name: "accelerator-detection"}, rule); err != nil {
@@ -269,6 +282,20 @@ func (r *PolicyReconciler) statusNodeFeature(ctx context.Context, p *v1alpha1.Ac
 	}
 	st := status("nodeFeature", v1alpha1.StateReady, "None", fmt.Sprintf("%d node(s) labelled", labelled))
 	return st, nil
+}
+
+// nfdInstalled reports whether the NodeFeatureRule CRD is served by the cluster.
+//
+// Checked through the RESTMapper (a cache lookup, no API call) rather than by
+// attempting the apply: an apply failure surfaces as a generic ApplyFailed with the
+// API server's wording, which tells an operator nothing about what to install.
+func (r *PolicyReconciler) nfdInstalled() bool {
+	if r.Client == nil || r.Client.RESTMapper() == nil {
+		return false
+	}
+	gvk := schema.GroupVersionKind{Group: "nfd.k8s-sigs.io", Version: "v1alpha1", Kind: "NodeFeatureRule"}
+	_, err := r.Client.RESTMapper().RESTMapping(gvk.GroupKind(), gvk.Version)
+	return err == nil
 }
 
 func (r *PolicyReconciler) statusDriver(ctx context.Context, p *v1alpha1.AcceleratorClusterPolicy, res resolved) (v1alpha1.ComponentStatus, error) {

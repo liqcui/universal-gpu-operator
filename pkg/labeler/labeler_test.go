@@ -2,6 +2,7 @@ package labeler
 
 import (
 	"testing"
+	"time"
 
 	"github.com/liqcui/universal-gpu-operator/pkg/resource"
 	"github.com/liqcui/universal-gpu-operator/pkg/vendors"
@@ -183,5 +184,62 @@ func TestVendorLabelsAreMergedAndSanitized(t *testing.T) {
 	}
 	if got[resource.LabelVendor] != string(vendors.AMD) {
 		t.Errorf("unified labels must still be present: %v", got)
+	}
+}
+
+// The five-minute replay is a backstop, not the drift-correction mechanism: when
+// the caller has the node's live labels, a deleted/changed key must trigger a write
+// on the next cycle instead of waiting for the timer.
+func TestNeedsWriteCorrectsDriftFromObservedLabels(t *testing.T) {
+	next := map[string]string{
+		resource.LabelVendor: "nvidia",
+		resource.LabelCount:  "2",
+	}
+	p := &Patcher{last: next, lastAt: time.Now()} // just wrote, cache is fresh
+
+	if p.needsWrite(next, next) {
+		t.Fatal("nothing changed and observed matches: must not write")
+	}
+
+	// Observed is missing one of our keys (someone deleted it).
+	drifted := map[string]string{resource.LabelVendor: "nvidia"}
+	if !p.needsWrite(next, drifted) {
+		t.Fatal("a deleted label must be re-written immediately, not after five minutes")
+	}
+
+	// Observed has a different value (someone changed it).
+	stale := map[string]string{resource.LabelVendor: "theader", resource.LabelCount: "2"}
+	if !p.needsWrite(next, stale) {
+		t.Fatal("a changed label must be re-written immediately")
+	}
+
+	// No observation available: fall back to the timer.
+	fresh := &Patcher{last: next, lastAt: time.Now()}
+	if fresh.needsWrite(next, nil) {
+		t.Fatal("with no observation, a fresh write must not be repeated")
+	}
+	old := &Patcher{last: next, lastAt: time.Now().Add(-6 * time.Minute)}
+	if !old.needsWrite(next, nil) {
+		t.Fatal("the periodic replay must still happen")
+	}
+}
+
+func TestNeedsWriteOnFirstRun(t *testing.T) {
+	p := &Patcher{}
+	if !p.needsWrite(Compute(Input{}), nil) {
+		t.Fatal("the first run must always write")
+	}
+}
+
+func TestContainsAll(t *testing.T) {
+	have := map[string]string{"a": "1", "b": "2"}
+	if !containsAll(have, map[string]string{"a": "1"}) {
+		t.Error("subset should match")
+	}
+	if containsAll(have, map[string]string{"a": "1", "c": "3"}) {
+		t.Error("missing key must not match")
+	}
+	if containsAll(have, map[string]string{"a": "9"}) {
+		t.Error("different value must not match")
 	}
 }

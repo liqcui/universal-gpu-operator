@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -143,5 +144,40 @@ func TestProfileStatusNeverMarshalsNilArrays(t *testing.T) {
 	}
 	if strings.Contains(string(raw), `"vendors":null`) {
 		t.Fatalf("vendors must be [] not null: %s", raw)
+	}
+}
+
+// The runtime gate is the difference between "capacity that works" and "capacity
+// that fails inside the container". It defaults to blocking, and
+// components.runtime.state=ignored is the only way to waive it — an explicit flag,
+// because a policy knob that silently does nothing is worse than no knob.
+func TestRuntimeGateBlocksByDefault(t *testing.T) {
+	a := newAgent(t, ModeNative)
+
+	notReady := vendors.RuntimeInfo{Required: true, Ready: false, Message: "no toolkit"}
+	if !a.runtimeBlocksVendor(notReady, nil) {
+		t.Fatal("a vendor whose runtime is missing must not be enumerated by default")
+	}
+
+	ready := vendors.RuntimeInfo{Required: true, Ready: true}
+	if a.runtimeBlocksVendor(ready, nil) {
+		t.Fatal("a ready runtime must not block enumeration")
+	}
+
+	if !a.runtimeBlocksVendor(ready, errors.New("boom")) {
+		t.Fatal("an error from Ensure must block unless waived")
+	}
+}
+
+func TestRuntimeGateCanBeWaived(t *testing.T) {
+	a := newAgent(t, ModeNative)
+	a.cfg.SkipRuntimeGate = true
+
+	notReady := vendors.RuntimeInfo{Required: true, Ready: false, Message: "no toolkit"}
+	if a.runtimeBlocksVendor(notReady, nil) {
+		t.Fatal("SkipRuntimeGate must let the vendor through even when the runtime is missing")
+	}
+	if a.runtimeBlocksVendor(notReady, errors.New("boom")) {
+		t.Fatal("SkipRuntimeGate must also ignore an Ensure error")
 	}
 }

@@ -68,6 +68,12 @@ type Config struct {
 	WriteProfile  bool
 	WriteTopology bool
 	WriteLabels   bool
+	// SkipRuntimeGate lets a vendor be enumerated even when its container-runtime
+	// integration is missing. Set from spec.components.runtime.state=disabled/
+	// ignored: the operator then advertises capacity for a vendor whose workloads
+	// may fail to start, which is the operator's explicit choice, not an accident.
+	// The runtime problem is still reported in the profile.
+	SkipRuntimeGate bool
 	// PatchCondition makes this process the single writer of the
 	// AcceleratorReady node condition. It requires nodes/status update and is
 	// enabled only on the accelerator-node role; the labeler runs on every node
@@ -277,7 +283,7 @@ func (a *Agent) evaluate(ctx context.Context, snap *discovery.Snapshot) []Vendor
 				SysRoot:   a.cfg.SysRoot,
 			})
 			st.Runtime = rtm
-			if err != nil || !rtm.Ready {
+			if a.runtimeBlocksVendor(rtm, err) {
 				st.Ready = false
 				st.Reason = "RuntimeNotReady"
 				if rtm.Message != "" {
@@ -285,6 +291,14 @@ func (a *Agent) evaluate(ctx context.Context, snap *discovery.Snapshot) []Vendor
 				}
 				states = append(states, st)
 				continue
+			}
+			if err != nil || !rtm.Ready {
+				// The gate was explicitly waived. Keep the reason visible on an
+				// otherwise-ready vendor so the Profile still explains why a
+				// workload on this node might not see the driver libraries.
+				klog.Warningf("vendor %s: runtime not ready but the gate is waived (components.runtime.state): %s",
+					v.ID(), rtm.Message)
+				st.Reason = "RuntimeWaived: " + rtm.Message
 			}
 		}
 
@@ -302,6 +316,20 @@ func (a *Agent) evaluate(ctx context.Context, snap *discovery.Snapshot) []Vendor
 	}
 
 	return states
+}
+
+// runtimeBlocksVendor decides whether a missing runtime stops enumeration.
+//
+// Default is yes: a container that starts without the vendor's runtime cannot open
+// the device, so advertising capacity only moves the failure to the workload.
+// SkipRuntimeGate exists so a policy can say "I know, advertise anyway" — and it
+// has to be an explicit flag, because the alternative (silently ignoring the
+// policy) is exactly the kind of dead knob this operator has been getting rid of.
+func (a *Agent) runtimeBlocksVendor(rtm vendors.RuntimeInfo, err error) bool {
+	if a.cfg.SkipRuntimeGate {
+		return false
+	}
+	return err != nil || !rtm.Ready
 }
 
 // Resource modes. The string values match the CRD enum.
@@ -402,12 +430,6 @@ func (a *Agent) publish(ctx context.Context, snap *discovery.Snapshot, states []
 		VendorLabels: vendorLabels,
 	}
 
-	if a.pat != nil && a.cfg.WriteLabels {
-		if err := a.pat.Sync(ctx, in); err != nil {
-			klog.Errorf("label sync: %v", err)
-		}
-	}
-
 	collected, err := collectMetrics(ctx, states)
 	if err != nil {
 		klog.V(4).Infof("collect metrics: %v", err)
@@ -449,12 +471,22 @@ func (a *Agent) publish(ctx context.Context, snap *discovery.Snapshot, states []
 		}
 	}
 
-	a.patchCondition(ctx, states, devices)
+	// The condition patch is also the node read: it returns the labels it saw, so
+	// the labeler can correct drift without a second API call. That is why labels
+	// are synced after it, not before.
+	observed := a.patchCondition(ctx, states, devices)
+	if a.pat != nil && a.cfg.WriteLabels {
+		if err := a.pat.Sync(ctx, in, observed); err != nil {
+			klog.Errorf("label sync: %v", err)
+		}
+	}
 }
 
-func (a *Agent) patchCondition(ctx context.Context, states []VendorState, devices []vendors.Device) {
+// patchCondition publishes AcceleratorReady and returns the node's labels as read
+// during that call (nil when the condition is not managed by this process).
+func (a *Agent) patchCondition(ctx context.Context, states []VendorState, devices []vendors.Device) map[string]string {
 	if a.k8s == nil || !a.cfg.PatchCondition {
-		return
+		return nil
 	}
 
 	status := corev1.ConditionFalse
@@ -483,9 +515,11 @@ func (a *Agent) patchCondition(ctx context.Context, states []VendorState, device
 		status, reason, message = corev1.ConditionTrue, "Ready", ""
 	}
 
-	if err := labeler.PatchCondition(ctx, a.k8s, a.cfg.NodeName, status, reason, message); err != nil {
+	labels, err := labeler.PatchCondition(ctx, a.k8s, a.cfg.NodeName, status, reason, message)
+	if err != nil {
 		klog.V(3).Infof("patch condition: %v", err)
 	}
+	return labels
 }
 
 func allVendorsReady(states []VendorState) bool {

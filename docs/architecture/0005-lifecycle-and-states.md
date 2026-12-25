@@ -199,3 +199,22 @@ discover 发现 7 张（原 8 张）
 2. **`components[x].state=disabled`**：走 `Cleanup`，只删带本 Operator managed-by 标签的对象，且拒绝碰 `ignored`。
 
 `ignored` 与 `disabled` 的差别在这里体现得最清楚：`ignored` 表示"这对象可能是别人的，我不管"；`disabled` 表示"这是我建的，现在拆掉"。
+
+### 8.1 两个组件状态会改变节点行为
+
+组件状态不只是"渲不渲染"，有两处会**改变 agent 的行为**，并因此必须以 flag 形式下发（agent 没有 API 访问）：
+
+| 设置 | 控制器下发 | 效果 |
+|---|---|---|
+| `components.labeler.state=disabled/ignored` | `--write-labels=true` | agent 接管标签写入。v0.4 之后 agent 只写 Profile 与节点条件，标签由 labeler 独占；禁用 labeler 而不交接，标签会静默冻结（`accelerator.com/model` 这类选择器随即指向过期硬件） |
+| `components.runtime.state=disabled/ignored` | `--skip-runtime-gate=true` | 即使厂商的容器运行时集成缺失，也继续枚举并上报容量。运行时问题仍在 Profile 的 vendor `reason` 里以 `RuntimeWaived:` 开头保留 |
+
+这两个 flag 存在的理由和 `--driver-min-version` 一样：**策略里的开关必须与 agent 的实际行为一致**，否则就是又一个"声明了但不生效"的字段（见评审报告）。
+
+### 8.2 缺少 NFD 时的降级
+
+`nodeFeature` 依赖 `nodefeaturerules.nfd.k8s-sigs.io`。CRD 不存在时该组件报 `Ignored / NFDNotInstalled`
+（并提示 `deploy/nfd/README.md`），**而不是 `Error`**：`devicePlugin` 依赖 `nodeFeature` 的状态，
+`Error` 会把整条链路卡死，让一个没装 NFD 的集群连 device plugin 都没有。
+此时节点标签需要由 NFD 或人工提供，其余组件照常工作。
+

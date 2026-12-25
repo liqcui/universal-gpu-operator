@@ -317,6 +317,21 @@ Intel 顺带暴露了三个通用陷阱，都已写进 0004/0006：
 `go test ./internal/scheduler/...`（vendor/model 硬过滤、前缀匹配、未知型号 fail closed、
 native 资源容量读取）。
 
+### P1-11　实机验证驱动的四个修复（kind + 模拟 NVIDIA 节点）
+
+在 kind 上把 NVIDIA 路径端到端跑通时暴露了四个"能跑但不对"的问题，均已修复并有回归用例：
+
+| # | 问题 | 修复 |
+|---|---|---|
+| 1 | v0.4 把标签写入从 agent 移到 labeler 后，`components.labeler.state=disabled` 会让标签**静默冻结**（agent `WriteLabels=false`，没人接手） | 控制器按 labeler 状态下发 `--write-labels=true` 给 agent；`TestAgentWritesLabelsWhenLabelerIsDisabled` |
+| 2 | `components.runtime.state=ignored` 对 agent 的运行时门禁**无效**：策略说"放行"，agent 仍拒绝枚举（`devices=[]`，容量消失） | 新增 `--skip-runtime-gate=true`；被放行时容量照报，Profile 用 `RuntimeWaived:` 保留原因；`TestRuntimeStateReachesTheAgentGate` |
+| 3 | 未安装 NFD 时 `nodeFeature=Error`，而 `devicePlugin` 依赖它 → 整条链路阻塞，报错是泛化的 `ApplyFailed` | 用 RESTMapper 探测 CRD：缺失时 `nodeFeature` 报 `Ignored/NFDNotInstalled` 且不渲染规则，`devicePlugin` 继续；`TestNodeFeatureDegradesWhenNFDIsMissing` |
+| 4 | 标签防抖只靠 5 分钟重放，**外部删改要等 ≤5 分钟才纠正** | agent 每轮本来就要 `Get` 一次节点写条件；把这份实时标签传给 labeler，任一自有键缺失/不匹配就立刻重写（零额外 API 调用），5 分钟仅作兜底；`TestNeedsWriteCorrectsDriftFromObservedLabels` |
+
+kind 上的验证结果：`PASS=18 FAIL=0`——labeler 禁用后 45s 内标签自愈、runtime 放行后容量保持、
+NFD 缺失时 devicePlugin 仍 Ready、恢复 NFD 后自动回到 Ready，以及一次 `nvidia.com/gpu: 1`
+冒烟 Pod 成功并注入 `/dev/nvidia1` + `NVIDIA_VISIBLE_DEVICES=GPU-…`。
+
 ### 附：一个必须在上线前处理的命名问题（v0.2 已处理）
 
 评审时 API group 是 `accelerator.example.com`，`example.com` 是 RFC 2606 保留域，出现在生产 CRD 里意味着与其他用同一占位域的工具冲突时无法仲裁。**v0.2 已把 group 改为 `accelerator.ugo.ai`**（CRD 文件、RBAC、webhook、agent 的 profile 写入、样例同步更新）。

@@ -165,9 +165,9 @@ webhook / agent / extender 从注册表读取。接新卡不需要改核心代�
 |---|---|---|---|
 | 1 | `nodeFeature` | 总是 | NFD 配置 + 各厂商 PCI ID 的 NodeFeatureRule |
 | 2 | `driver` | 总是 | `mode=validate`（默认，驱动由装机镜像提供）。`mode=managed` 会被**显式拒绝**而不是静默降级（见 P2-2 路线：托管交给 KMM） |
-| 3 | `runtime` | 仅 `NeedsRuntimeHook` 的厂商 | NVIDIA toolkit / 昇腾 runtime；平头哥、AMD、沐曦跳过。**只检测、从不改 containerd 配置**，所以没有 validate/managed 之分 |
+| 3 | `runtime` | 仅 `NeedsRuntimeHook` 的厂商 | NVIDIA toolkit / 昇腾 runtime；平头哥、AMD、沐曦跳过。**只检测、从不改 containerd 配置**，所以没有 validate/managed 之分。`state: ignored` 会**放行**该厂商（容量照报、Profile 里标 `RuntimeWaived`），适合"我知道缺运行时，先让卡可见" |
 | 4 | `devicePlugin` | 总是 | 资源上报：默认按卡报各厂商原生名（unified 模式则只报聚合名） |
-| 5 | `labeler` | 总是 | 统一标签，全节点 |
+| 5 | `labeler` | 总是 | 统一标签，全节点。**禁用/忽略它时控制器会让 agent 接管写标签**（否则标签会静默冻结） |
 | 6 | `topology` | 可选 | NUMA/PCIe/互连注解 |
 | 7 | `metrics` | 可选 | 统一指标名 + DCGM 兼容别名（仅名称与单位一致的三项，见 `pkg/metrics.Alias`） |
 | 8 | `validator` | 可选 | 部署后真实分配一张卡验证 |

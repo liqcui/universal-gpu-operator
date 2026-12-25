@@ -249,6 +249,22 @@ func (r *PolicyReconciler) resolve(p *v1alpha1.AcceleratorClusterPolicy) resolve
 		}
 	}
 
+	// The labeler role is the only writer of accelerator.com/* labels (v0.4 split
+	// agent -> profile/condition, labeler -> labels). If a policy disables the
+	// labeler, the agent has to take over, otherwise labels silently stop updating
+	// and every selector on accelerator.com/model quietly rots.
+	if !componentEnabled(p, "labeler") {
+		args = append(args, "--write-labels=true")
+	}
+
+	// components.runtime.state=ignored/disabled means "I know the container-runtime
+	// integration is missing, do not block on it". The gate lives in the agent
+	// (it decides whether to enumerate a vendor), so the decision has to travel as
+	// a flag — otherwise the policy knob and the behaviour disagree.
+	if !componentEnabled(p, "runtime") {
+		args = append(args, "--skip-runtime-gate=true")
+	}
+
 	return resolved{
 		namespace:    ns,
 		unified:      unified,
@@ -304,6 +320,23 @@ func resourceMode(p *v1alpha1.AcceleratorClusterPolicy) v1alpha1.ResourceMode {
 		return v1alpha1.ResourceModeUnified
 	}
 	return v1alpha1.ResourceModeNative
+}
+
+// componentEnabled reports whether a component is meant to run.
+//
+// An absent entry means enabled (the documented default). "disabled" and
+// "ignored" both mean this operator is not running it — which is what matters for
+// deciding whether something else has to pick up the work.
+func componentEnabled(p *v1alpha1.AcceleratorClusterPolicy, name string) bool {
+	if p == nil {
+		return true
+	}
+	switch p.Spec.Components[name].State {
+	case v1alpha1.ComponentDisabled, v1alpha1.ComponentIgnored:
+		return false
+	default:
+		return true
+	}
 }
 
 func aggregate(statuses []v1alpha1.ComponentStatus) (phase, reason, message string) {

@@ -54,6 +54,10 @@ func main() {
 		"native (default): advertise each vendor's own resource name | unified: advertise only the unified one")
 	flag.StringVar(&cfg.UnifiedResource, "unified-resource", cfg.UnifiedResource, "the unified extended resource name")
 	flag.StringVar(&cfg.DriverMode, "driver-mode", "validate", "validate|managed (managed is refused by this build)")
+	flag.BoolVar(&cfg.WriteLabels, "write-labels", false,
+		"agent role only: also maintain accelerator.com/* node labels (use when the labeler component is disabled)")
+	flag.BoolVar(&cfg.SkipRuntimeGate, "skip-runtime-gate", false,
+		"enumerate a vendor even when its container-runtime integration is missing (policy components.runtime.state=ignored)")
 	flag.StringVar(&cfg.NodeName, "node", cfg.NodeName, "deprecated alias of --node-name")
 
 	disabled := stringSliceFlag{}
@@ -99,7 +103,9 @@ func main() {
 		// On accelerator nodes the agent is the single writer of the profile and
 		// the AcceleratorReady condition; labels belong to the labeler.
 		cfg.RunDevicePlugin = true
-		cfg.WriteLabels = false
+		// --write-labels (default false) is left as parsed: the controller sets it
+		// when the labeler component is disabled, and then the agent is the only
+		// label writer that exists.
 		cfg.WriteProfile = true
 		cfg.PatchCondition = true
 	default:

@@ -322,8 +322,18 @@ GPU_MODEL="NVIDIA A100-SXM4-80GB" GPU_COUNT=2 hack/kind-e2e.sh
 
 脚本从**空 Docker** 开始：创建 kind 集群、用仓库里的 `Dockerfile.operator`/`Dockerfile.agent`
 构建镜像、先在**没有 NFD** 的集群上装 operator（验证降级而不是死锁）、再装真实 NFD、写入
-模拟的 PCI/procfs//dev 事实、最后按三个阶段断言：工作负载链路、三个开关（labeler 接管/漂移纠正、
-runtime 放行、运行时收回）、NFD 配置合并（含幂等与"保留管理员配置"）。
+模拟的 PCI/procfs//dev 事实，最后按五个阶段断言：
+
+| phase | 断言数 | 内容 |
+|---|---|---|
+| `install` / `nfd` | 14 | 无 NFD 时降级、NFD 消费我们的规则、状态消息可诊断 |
+| `workload` | 18 | fixture → 标签 → 容量 → Profile/条件/指标 → 冒烟 Pod 拿到设备与 UUID |
+| `switches` | 11 | labeler 接管与漂移纠正、runtime 放行/收回 |
+| `nfdconfig` | 12 | 合并 NFD 配置（保留注释/缩进/键序，幂等） |
+| `webhook` | 12 | 真实准入：unified 下改写 `nvidia.com/gpu`→`accelerator.com/gpu` 且 Pod 能跑；native 下不改写 |
+| `extender` | 5 | 专用调度器实例 + extender：型号不匹配 → `Pending`，匹配 → 落到加速节点 |
+
+`PHASES=install,workload` 只跑指定阶段；`REUSE_CLUSTER=1` 复用上次 `KEEP=1` 留下的集群。
 
 硬件是唯一被模拟的部分：容器里没有 GPU，所以 PCI 属性、`/proc/driver/nvidia/gpus/*`、
 `/dev/nvidia*` 与一个 stub `nvidia-container-toolkit` 写进 kind 节点；kubelet、设备插件注册、

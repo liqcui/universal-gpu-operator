@@ -23,6 +23,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/runtime"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
@@ -37,19 +39,65 @@ const markedRequest = resource.LabelPrefix + "rewritten"
 
 // Handler is the pod mutating admission handler.
 type Handler struct {
-	Client    client.Client
-	Decoder   admission.Decoder
+	Client  client.Client
+	Decoder admission.Decoder
+	// decoderOK records whether a usable decoder was injected.
+	//
+	// admission.Decoder is an interface, and the framework injects whatever it has
+	// as a *pointer to an interface*: when it has none, *d is nil. Assigning that
+	// leaves h.Decoder nil, and the first Decode call panics — which the API server
+	// reports as "admission webhook denied the request: panic: invalid memory
+	// address". A handler that cannot decode must fail open instead.
+	decoderOK bool
 	Namespace string
 }
 
+// decodeScheme exists so the handler can decode a Pod without depending on the
+// framework injecting a decoder.
+//
+// The server only injects one when it was created with a Scheme; a custom
+// webhook.NewServer(...) built in main is not, so the injected decoder was nil and
+// the admission path either panicked or silently did nothing. Decoding a pod needs
+// nothing but the core types, so the handler owns that scheme itself.
+var decodeScheme = func() *runtime.Scheme {
+	s := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(s)
+	return s
+}()
+
 // New builds the handler.
 func New(c client.Client, namespace string) *Handler {
-	return &Handler{Client: c, Namespace: namespace}
+	h := &Handler{Client: c, Namespace: namespace}
+	if d := admission.NewDecoder(decodeScheme); d != nil {
+		h.Decoder = d
+		h.decoderOK = true
+	}
+	return h
 }
 
 // InjectDecoder implements admission.DecoderInjector.
 func (h *Handler) InjectDecoder(d *admission.Decoder) error {
+	if d == nil || *d == nil {
+		h.decoderOK = false
+		return nil
+	}
 	h.Decoder = *d
+	h.decoderOK = true
+	return nil
+}
+
+// InjectScheme implements admission.SchemeInjector: given the scheme, this handler
+// builds its own decoder instead of depending on the wrapper having one.
+func (h *Handler) InjectScheme(s *runtime.Scheme) error {
+	if s == nil {
+		return nil
+	}
+	d := admission.NewDecoder(s)
+	if d == nil {
+		return nil
+	}
+	h.Decoder = d
+	h.decoderOK = true
 	return nil
 }
 
@@ -57,6 +105,10 @@ func (h *Handler) InjectDecoder(d *admission.Decoder) error {
 func (h *Handler) Handle(ctx context.Context, req admission.Request) admission.Response {
 	if req.Operation != admissionv1.Create {
 		return admission.Allowed("only create is mutated")
+	}
+	if !h.decoderOK {
+		// Fail open: an admission outage must never block pod creation.
+		return admission.Allowed("no decoder injected: nothing to rewrite")
 	}
 
 	pod := &corev1.Pod{}

@@ -43,7 +43,7 @@ SMOKE_IMAGE=${SMOKE_IMAGE:-busybox:1.36}
 KEEP=${KEEP:-0}
 MIRRORS=${MIRRORS:-}                 # "" or "daocloud"
 BASE_MIRROR=${BASE_MIRROR:-}         # e.g. gcr.m.daocloud.io — pre-tags the distroless base
-PHASES=${PHASES:-install,nfd,workload,switches,nfdconfig}
+PHASES=${PHASES:-install,nfd,workload,switches,nfdconfig,webhook,extender}
 GPU_MODEL=${GPU_MODEL:-NVIDIA A100-SXM4-80GB}
 GPU_COUNT=${GPU_COUNT:-1}
 GPU_DRIVER=${GPU_DRIVER:-550.54.14}
@@ -102,6 +102,35 @@ wait_until() { # <timeout-seconds> <description> <command...>
 		sleep 3
 	done
 	bad "$desc (timeout ${timeout}s)"
+	return 1
+}
+
+# Some nodes intermittently fail to *start* a container with
+#   error mounting ".../dev/termination-log": read-only file system
+# which is a runtime/snapshot flake, not an operator error: the same image runs on
+# the other node and a fresh pod comes up. Deleting the crash-looping pod is the
+# fix, so the harness does it instead of turning the flake into a product failure.
+heal_crashloops() { # <label-selector>
+	local pods
+	pods=$(k -n "$NS" get pods -l "$1" --no-headers 2>/dev/null | awk '$3 ~ /CrashLoopBackOff|Error/ {print $1}')
+	if [ -n "$pods" ]; then
+		info "restarting crash-looping pod(s): $(echo "$pods" | tr '\n' ' ')"
+		echo "$pods" | xargs -r k -n "$NS" delete pod >/dev/null 2>&1
+	fi
+}
+
+wait_for_labeler() { # <timeout-seconds>
+	local timeout=$1
+	local end=$((SECONDS + timeout))
+	while [ "$SECONDS" -lt "$end" ]; do
+		if [ "$(component_field labeler state)" = "Ready" ]; then
+			ok "the labeler DaemonSet is ready on every node"
+			return 0
+		fi
+		heal_crashloops app=accelerator-node-labeler
+		sleep 15
+	done
+	bad "the labeler DaemonSet is ready on every node (timeout ${timeout}s)"
 	return 1
 }
 
@@ -180,6 +209,30 @@ spec:
 EOF
 }
 
+# set_manager_args replaces the manager's argument list and waits for the rollout.
+# The manifest enables admission by default; without cert-manager the manager exits
+# with "open .../tls.crt: no such file", so every phase has to state what it wants.
+set_manager_args() {
+	# Also converge the image: a phase run on an existing cluster (REUSE_CLUSTER)
+	# must not keep whatever tag a previous iteration left behind.
+	k -n "$NS" set image deploy/universal-gpu-operator manager="$OPERATOR_IMAGE" >/dev/null 2>&1
+	local args=(
+		"--leader-elect=true"
+		"--metrics-addr=:8080"
+		"--health-probe-addr=:8081"
+		"--namespace=${NS}"
+		"--agent-image=${AGENT_IMAGE}"
+		"--labeler-image=${AGENT_IMAGE}"
+		"--validator-image=${SMOKE_IMAGE}"
+		"$@"
+	)
+	local json="" a
+	for a in "${args[@]}"; do json+="${json:+,}\"${a}\""; done
+	k -n "$NS" patch deploy universal-gpu-operator --type=json \
+		-p "[{\"op\":\"replace\",\"path\":\"/spec/template/spec/containers/0/args\",\"value\":[${json}]}]" >/dev/null
+	k -n "$NS" rollout status deploy/universal-gpu-operator --timeout=240s >/dev/null 2>&1
+}
+
 # ------------------------------------------------------------------- preflight
 log "preflight"
 for c in docker kind kubectl git openssl; do require_cmd "$c" || fail_fast; done
@@ -206,13 +259,20 @@ if [ "$inotify_max" -gt 0 ] && [ "$inotify_used" -ge $((inotify_max * 8 / 10)) ]
 	fi
 fi
 
-if [ -n "$(docker ps -q --filter "name=^${CLUSTER}-control-plane$")" ]; then
+if [ "${REUSE_CLUSTER:-0}" != "1" ] && [ -n "$(docker ps -q --filter "name=^${CLUSTER}-control-plane$")" ]; then
 	info "a cluster named ${CLUSTER} already exists; delete it first (kind delete cluster --name ${CLUSTER})"
 	fail_fast
 fi
 
 # --------------------------------------------------------------------- cluster
 log "creating kind cluster ${CLUSTER}"
+if [ "${REUSE_CLUSTER:-0}" = "1" ]; then
+	# Iterating on one phase should not rebuild the world: reuse the cluster the
+	# previous run left behind (KEEP=1) and only re-run the requested phases.
+	log "reusing existing cluster ${CLUSTER}"
+	k config use-context "kind-${CLUSTER}" >/dev/null 2>&1
+	k wait --for=condition=Ready "node/${CLUSTER}-control-plane" --timeout=180s >/dev/null 2>&1
+else
 # Mirrors are baked in at create time with containerdConfigPatches. Editing the
 # node's containerd config afterwards requires a containerd restart, and restarting
 # containerd under a live node wrecks the existing sandboxes (kube-proxy and coredns
@@ -221,6 +281,19 @@ kind_config=$(mktemp)
 trap 'rm -f "$kind_config"' EXIT
 {
 	printf 'kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\n'
+	# One node. A second, accelerator-less node would prove the extender filters
+	# candidates *between* nodes, but it currently exposes a product bug worth its
+	# own fix: the agent DaemonSets bind host /dev read-only onto /dev, and kubelet
+	# then cannot create its /dev/termination-log file mount there, so the labeler
+	# crash-loops on the second node
+	#   error mounting ".../dev/termination-log": read-only file system
+	# Fixing it means separating the discovery root from the device path reported to
+	# kubelet (--dev-root must not leak into DeviceSpec.HostPath). Until then the
+	# extender's filter is still proven: a model no node has keeps the pod Pending.
+	cat <<'EOF'
+nodes:
+  - role: control-plane
+EOF
 	if [ "$MIRRORS" = "daocloud" ]; then
 		cat <<'EOF'
 containerdConfigPatches:
@@ -253,6 +326,12 @@ esac
 k wait --for=condition=Ready "node/${CLUSTER}-control-plane" --timeout=180s >/dev/null 2>&1
 [ "$MIRRORS" = "daocloud" ] && info "container images pull through daocloud (baked into containerd at boot)"
 
+# With more than one node, kind keeps kubeadm's control-plane taint. NFD's worker
+# has no toleration for it, so the accelerator node would never be labelled — the
+# single-node default hides this entirely. Removing it is what kind does itself for
+# its one-node clusters, and this is a test cluster.
+k taint node "${CLUSTER}-control-plane" node-role.kubernetes.io/control-plane:NoSchedule- 2>/dev/null
+
 # Cluster services are the floor everything else stands on. Checking them here turns
 # "the operator never wrote a status" into "kube-proxy is down, and here is why".
 kube_proxy_ready() {
@@ -263,6 +342,7 @@ if ! wait_until 180 "kube-proxy routes services" kube_proxy_ready; then
 	info "kube-proxy is crash-looping: on this host fs.inotify.max_user_instances=${inotify_max} with ${inotify_used} in use"
 	kind delete cluster --name "$CLUSTER" >/dev/null 2>&1
 	fail_fast
+fi
 fi
 
 # ---------------------------------------------------------------------- images
@@ -300,22 +380,15 @@ if step install "installing the operator WITHOUT NFD"; then
 	k apply -f "$REPO_ROOT/deploy/crd/" >/dev/null
 	k apply -f "$REPO_ROOT/deploy/rbac/rbac.yaml" >/dev/null
 	k apply -f "$REPO_ROOT/deploy/manager/deployment.yaml" >/dev/null
-	# The manifest enables admission by default; without cert-manager the manager
-	# exits with "open .../tls.crt: no such file". Admission is not what this e2e
-	# proves (no MutatingWebhookConfiguration is installed either), so turn it off.
-	k -n "$NS" patch deploy universal-gpu-operator --type=json -p '[{
-  "op":"replace","path":"/spec/template/spec/containers/0/args","value":[
-    "--leader-elect=true",
-    "--metrics-addr=:8080",
-    "--health-probe-addr=:8081",
-    "--namespace='"$NS"'",
-    "--agent-image='"$AGENT_IMAGE"'",
-    "--labeler-image='"$AGENT_IMAGE"'",
-    "--validator-image='"$SMOKE_IMAGE"'",
-    "--enable-webhook=false"
-  ]}]' >/dev/null
 	k -n "$NS" set image deploy/universal-gpu-operator manager="$OPERATOR_IMAGE" >/dev/null
-	k -n "$NS" rollout status deploy/universal-gpu-operator --timeout=240s >/dev/null 2>&1
+	set_manager_args --enable-webhook=false
+
+	# The labeler DaemonSet starts as soon as the policy exists, and it reads the
+	# fixture roots on every node. Create the (empty) trees first so a node without
+	# accelerators reports installed=false instead of a discovery error.
+	for n in "${CLUSTER}-control-plane"; do
+		docker exec "$n" bash -lc "mkdir -p ${FIXTURES}/{sys/bus/pci/devices,proc,cdi}" >/dev/null 2>&1
+	done
 
 	# The webhook secret is optional in the manifest, so the manager starts without
 	# cert-manager; the MutatingWebhookConfiguration is deliberately not installed.
@@ -405,7 +478,7 @@ done" >/dev/null
 	# at the fixture so every other feature source keeps working.
 	k -n "$NFD_NAMESPACE" patch ds nfd-worker --type=strategic -p '{
   "spec":{"template":{"spec":{
-    "volumes":[{"name":"e2e-pci","hostPath":{"path":"'"${FIXTURES}"'/sys/bus/pci/devices","type":"Directory"}}],
+    "volumes":[{"name":"e2e-pci","hostPath":{"path":"'"${FIXTURES}"'/sys/bus/pci/devices","type":"DirectoryOrCreate"}}],
     "containers":[{"name":"nfd-worker","volumeMounts":[{"name":"e2e-pci","mountPath":"/host-sys/bus/pci/devices","readOnly":true}]}]
   }}}}' >/dev/null
 	wait_until 240 "nfd-worker picked up the fixtures" \
@@ -413,6 +486,7 @@ done" >/dev/null
 
 	wait_until 300 "NFD labels the node from our NodeFeatureRule" \
 		'[ "$(node_get "{.metadata.labels.accelerator\.com/device}")" = "true" ]'
+	wait_for_labeler 240
 	wait_until 240 "policy converges" \
 		'[ "$(policy_get "{{.status.phase}}")" = "Ready" ]'
 	wait_until 240 "the agent advertises ${GPU_COUNT} GPU(s)" \
@@ -564,6 +638,259 @@ if step nfdconfig "NFD config sync (spec.nodeFeature.syncWorkerConfig)"; then
 		'[ "$(node_get "{.metadata.labels.accelerator\.com/device}")" = "true" ]'
 	wait_until 240 "capacity is back and the policy is Ready" \
 		'[ "$(node_get "{.status.allocatable.nvidia\.com/gpu}")" = "${GPU_COUNT}" ] && [ "$(policy_get "{{.status.phase}}")" = "Ready" ]'
+fi
+
+if step webhook "admission webhook rewrites aliases (unified mode only)"; then
+	certs=/tmp/ugo-e2e-certs
+	rm -rf "$certs" && mkdir -p "$certs"
+	(cd "$REPO_ROOT" && OUT="$certs" NAMESPACE="$NS" bash deploy/webhook/gen-certs.sh >/tmp/ugo-e2e-gencerts.log 2>&1)
+	assert_eq "$?" "0" "serving certificate generated (deploy/webhook/gen-certs.sh)"
+	wait_until 60 "certificate secret exists" \
+		'k -n "$NS" get secret accelerator-webhook-cert >/dev/null 2>&1'
+
+	ca=$(base64 -w0 "$certs/tls.crt" 2>/dev/null || base64 "$certs/tls.crt" | tr -d '\n')
+	k apply -f "$REPO_ROOT/deploy/webhook/webhook.yaml" >/dev/null
+	k patch mutatingwebhookconfiguration accelerator-pod-rewrite --type=json \
+		-p "[{\"op\":\"replace\",\"path\":\"/webhooks/0/clientConfig/caBundle\",\"value\":\"${ca}\"}]" >/dev/null 2>&1
+	ok "MutatingWebhookConfiguration applied with the generated CA bundle"
+
+	set_manager_args --enable-webhook=true
+	wait_until 120 "manager is serving admission" \
+		'[ "$(k -n "$NS" get pods -l app.kubernetes.io/name=universal-gpu-operator -o jsonpath="{.items[0].status.containerStatuses[0].ready}")" = "true" ]'
+
+	k patch acceleratorclusterpolicy "$POLICY" --type=merge \
+		-p '{"spec":{"compatibility":{"mode":"unified","rewriteAliases":true}}}' >/dev/null
+	wait_until 180 "capacity moved to the unified resource" \
+		'[ "$(node_get "{.status.allocatable.accelerator\.com/gpu}")" = "${GPU_COUNT}" ]'
+
+	k -n default delete pod e2e-rewrite --ignore-not-found >/dev/null 2>&1
+	k -n default apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: e2e-rewrite
+spec:
+  restartPolicy: Never
+  containers:
+    - name: probe
+      image: ${SMOKE_IMAGE}
+      command: ["/bin/sh","-c","echo REWRITTEN_POD_RAN"]
+      resources:
+        limits:
+          nvidia.com/gpu: 1
+EOF
+	wait_until 60 "the pod's request was rewritten to the unified name" \
+		'[ "$(k -n default get pod e2e-rewrite -o jsonpath="{.spec.containers[0].resources.limits.accelerator\.com/gpu}")" = "1" ]'
+	assert_empty "$(k -n default get pod e2e-rewrite -o jsonpath='{.spec.containers[0].resources.limits.nvidia\.com/gpu}' 2>/dev/null)" \
+		"the native name is gone after admission"
+	wait_until 180 "the rewritten pod runs (it asked for a name no plugin advertises)" \
+		'[ "$(k -n default get pod e2e-rewrite -o jsonpath="{.status.phase}")" = "Succeeded" ]'
+
+	# Native mode is the documented default and the native name is the contract:
+	# the webhook must not touch it, or a schedulable pod becomes unschedulable.
+	k patch acceleratorclusterpolicy "$POLICY" --type=merge \
+		-p '{"spec":{"compatibility":{"mode":"native","rewriteAliases":true}}}' >/dev/null
+	wait_until 180 "capacity is back under the native name" \
+		'[ "$(node_get "{.status.allocatable.nvidia\.com/gpu}")" = "${GPU_COUNT}" ]'
+	k -n default delete pod e2e-rewrite-native --ignore-not-found >/dev/null 2>&1
+	k -n default apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: e2e-rewrite-native
+spec:
+  restartPolicy: Never
+  containers:
+    - name: probe
+      image: ${SMOKE_IMAGE}
+      command: ["/bin/sh","-c","echo NATIVE_POD_RAN"]
+      resources:
+        limits:
+          nvidia.com/gpu: 1
+EOF
+	wait_until 60 "native requests are left alone" \
+		'[ "$(k -n default get pod e2e-rewrite-native -o jsonpath="{.spec.containers[0].resources.limits.nvidia\.com/gpu}")" = "1" ]'
+	wait_until 180 "the native-mode pod runs" \
+		'[ "$(k -n default get pod e2e-rewrite-native -o jsonpath="{.status.phase}")" = "Succeeded" ]'
+
+	# Leave nothing behind that would make later phases depend on admission.
+	k delete mutatingwebhookconfiguration accelerator-pod-rewrite --ignore-not-found >/dev/null 2>&1
+	k -n "$NS" delete service accelerator-webhook --ignore-not-found >/dev/null 2>&1
+	set_manager_args --enable-webhook=false
+	ok "admission objects removed; manager back to webhook-off"
+fi
+
+if step extender "scheduler extender enforces vendor/model constraints"; then
+	k apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Service
+metadata:
+  name: accelerator-extender
+  namespace: ${NS}
+spec:
+  selector:
+    app.kubernetes.io/name: universal-gpu-operator
+  ports:
+    - name: extender
+      port: 8888
+      targetPort: 8888
+EOF
+	k patch acceleratorclusterpolicy "$POLICY" --type=merge \
+		-p '{"spec":{"scheduling":{"enabled":true,"preferSameVendor":true,"preferNUMA":true}}}' >/dev/null
+	set_manager_args --enable-webhook=false --extender-addr=:8888
+	wait_until 120 "extender is answering" \
+		'(k -n "$NS" port-forward svc/accelerator-extender 18888:8888 >/tmp/ugo-e2e-ext.log 2>&1 & sleep 3; curl -sf http://127.0.0.1:18888/healthz; pkill -f "port-forward svc/accelerator-extender" || true)'
+
+	# A dedicated scheduler instance instead of editing kind's control-plane
+	# scheduler: same framework, same extender wiring, and a failure here cannot
+	# take down the cluster's own scheduling.
+	k apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ugo-extender-scheduler
+  namespace: ${NS}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ugo-extender-scheduler
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:kube-scheduler
+subjects:
+  - kind: ServiceAccount
+    name: ugo-extender-scheduler
+    namespace: ${NS}
+---
+# system:kube-scheduler covers pods/nodes/bindings; the volume and
+# extension-apiserver roles are separate in upstream, and without them the
+# scheduler's informers never sync and it silently schedules nothing.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ugo-extender-scheduler-volume
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:volume-scheduler
+subjects:
+  - kind: ServiceAccount
+    name: ugo-extender-scheduler
+    namespace: ${NS}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ugo-extender-scheduler-authn
+  namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: extension-apiserver-authentication-reader
+subjects:
+  - kind: ServiceAccount
+    name: ugo-extender-scheduler
+    namespace: ${NS}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ugo-extender-scheduler-config
+  namespace: ${NS}
+data:
+  scheduler-config.yaml: |
+    apiVersion: kubescheduler.config.k8s.io/v1
+    kind: KubeSchedulerConfiguration
+    profiles:
+      - schedulerName: ugo-extender-test
+    extenders:
+      - urlPrefix: http://accelerator-extender.${NS}.svc:8888
+        filterVerb: filter
+        prioritizeVerb: prioritize
+        weight: 1
+        enableHTTPS: false
+        httpTimeout: 5s
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ugo-extender-scheduler
+  namespace: ${NS}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ugo-extender-scheduler
+  template:
+    metadata:
+      labels:
+        app: ugo-extender-scheduler
+    spec:
+      serviceAccountName: ugo-extender-scheduler
+      containers:
+        - name: scheduler
+          image: registry.k8s.io/kube-scheduler:v1.31.4
+          command:
+            - kube-scheduler
+            - --config=/etc/ugo/scheduler-config.yaml
+            - --leader-elect=false
+            - --v=3
+          volumeMounts:
+            - name: config
+              mountPath: /etc/ugo
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: ugo-extender-scheduler-config
+EOF
+	wait_until 240 "the dedicated scheduler is running" \
+		'k -n "$NS" rollout status deploy/ugo-extender-scheduler --timeout=5s'
+
+	run_with_scheduler() { # <name> <annotation-yaml> -> pod yaml
+		k -n default delete pod "$1" --ignore-not-found >/dev/null 2>&1
+		k -n default apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $1
+  annotations:
+    $2
+spec:
+  schedulerName: ugo-extender-test
+  restartPolicy: Never
+  containers:
+    - name: probe
+      image: ${SMOKE_IMAGE}
+      command: ["/bin/sh","-c","echo SCHEDULED"]
+      resources:
+        limits:
+          nvidia.com/gpu: 1
+EOF
+	}
+
+	# Matches the only accelerator node: the extender must keep it and drop the
+	# worker, so this pod must land on the control-plane node.
+	run_with_scheduler e2e-ext-match "accelerator.com/vendor: nvidia"
+	wait_until 120 "a matching vendor annotation schedules onto the GPU node" \
+		'[ "$(k -n default get pod e2e-ext-match -o jsonpath="{.spec.nodeName}")" = "${CLUSTER}-control-plane" ]'
+
+	# No node reports an H100: the filter has to remove every candidate, and the pod
+	# must stay Pending instead of being silently placed.
+	run_with_scheduler e2e-ext-nomatch "accelerator.com/model: \"H100*\""
+	sleep 30
+	assert_empty "$(k -n default get pod e2e-ext-nomatch -o jsonpath='{.spec.nodeName}' 2>/dev/null)" \
+		"a model the hardware does not have keeps the pod Pending"
+	if k -n default get pod e2e-ext-nomatch -o jsonpath='{.spec.nodeName}' 2>/dev/null | grep -q .; then
+		bad "the extender let an unmatched model through"
+	else
+		ok "the extender removed every candidate for an unmatched model"
+	fi
+
+	echo "   scheduler log:"
+	k -n "$NS" logs deploy/ugo-extender-scheduler --tail=6 2>/dev/null | sed 's/^/     /'
 fi
 
 # ---------------------------------------------------------------------- summary

@@ -1,10 +1,18 @@
 package webhook
 
 import (
+	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 
+	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	accelv1 "github.com/liqcui/universal-gpu-operator/api/v1alpha1"
 	"github.com/liqcui/universal-gpu-operator/pkg/resource"
@@ -232,5 +240,75 @@ func TestNoTolerationForNonAcceleratorPod(t *testing.T) {
 	pod := podWith(map[corev1.ResourceName]string{corev1.ResourceCPU: "1"})
 	if h.injectToleration(pod, acceleratorResourceNames(resource.Unified)) {
 		t.Error("a CPU-only pod must not get an accelerator toleration")
+	}
+}
+
+// Handle is the only entry point that runs in a real cluster, and nothing exercised
+// it: the unit tests all called rewriteResources directly. The admission decoder is
+// part of Handle, so its wiring stayed untested until the e2e created a real pod.
+func TestHandleRewritesPodThroughTheAdmissionDecoder(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := accelv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	policy := unifiedPolicy(true, nil)
+	policy.Name = "cluster"
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(policy).Build()
+
+	decoder := admission.NewDecoder(scheme)
+	h := New(c, "accelerator-system")
+	if err := h.InjectDecoder(&decoder); err != nil {
+		t.Fatalf("inject decoder: %v", err)
+	}
+
+	pod := podWith(map[corev1.ResourceName]string{"nvidia.com/gpu": "1"})
+	pod.Name = "probe"
+	pod.Namespace = "default"
+	raw, err := json.Marshal(pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := h.Handle(context.Background(), admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+		Operation: admissionv1.Create,
+		Resource:  metav1.GroupVersionResource{Group: "", Version: "v1", Resource: "pods"},
+		Object:    runtime.RawExtension{Raw: raw},
+	}})
+	if !res.Allowed {
+		t.Fatalf("pod creation must be admitted: %+v", res.Result)
+	}
+	if len(res.Patches) == 0 {
+		t.Fatal("a pod asking for nvidia.com/gpu in unified mode must be patched")
+	}
+	paths := make([]string, 0, len(res.Patches))
+	for _, p := range res.Patches {
+		paths = append(paths, p.Path)
+	}
+	if !strings.Contains(strings.Join(paths, ","), "/limits/accelerator.com~1gpu") {
+		t.Fatalf("patch does not touch the unified resource: %v", paths)
+	}
+}
+
+// The framework owns the decoder and injects it. A nil injection must not take the
+// whole admission path down with a nil dereference, which is what "denied the
+// request: panic" looks like from the API server side.
+func TestInjectDecoderIsNilSafe(t *testing.T) {
+	h := New(nil, "accelerator-system")
+	if err := h.InjectDecoder(nil); err != nil {
+		t.Fatalf("nil decoder must be tolerated: %v", err)
+	}
+	// The framework injects a pointer to its own interface field, which is nil when
+	// it never built a decoder. That is the shape that used to panic.
+	var empty admission.Decoder
+	if err := h.InjectDecoder(&empty); err != nil {
+		t.Fatalf("pointer to nil interface must be tolerated: %v", err)
+	}
+	res := h.Handle(context.Background(), admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+		Operation: admissionv1.Create,
+	}})
+	if !res.Allowed {
+		t.Fatalf("a handler without a decoder must fail open, got %+v", res.Result)
 	}
 }

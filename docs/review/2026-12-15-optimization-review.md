@@ -349,6 +349,16 @@ NFD 缺失时 devicePlugin 仍 Ready、恢复 NFD 后自动回到 Ready，以及
 两空格缩进全部保留，`03` 被追加；节点重新获得 `accelerator.com/device=true`；后续 reconcile 不再写
 （resourceVersion 不变）。
 
+### P1-13　e2e 补上准入与调度后发现的三个缺陷
+
+`hack/kind-e2e.sh` 增加 `webhook` 与 `extender` 两个阶段后，两处只在真实集群里才暴露的问题：
+
+| # | 问题 | 修复 |
+|---|---|---|
+| 1 | **准入 webhook 一被调用就 panic**（API server 侧表现为 `admission webhook denied the request: panic: invalid memory address`）。`admission.Decoder` 是接口，而自建的 `webhook.NewServer` 没带 Scheme，框架注入的是"指向 nil 接口的指针"，`h.Decoder = *d` 之后第一次 `Decode` 就空指针 | handler 自带只含 core 类型的 scheme 并自建 decoder；`InjectDecoder`/`InjectScheme` 改为 nil 安全，无法解码时 **fail-open**（`Allowed`）而不是 panic。新增 `TestHandleRewritesPodThroughTheAdmissionDecoder`（此前所有单测都只调 `rewriteResources`，`Handle` 从未被测过）与 `TestInjectDecoderIsNilSafe` |
+| 2 | **读宿主 `/dev` 只读挂到 `/dev` 会与 kubelet 的 `/dev/termination-log` 挂载冲突**：多节点集群里 labeler 反复 `error mounting ".../dev/termination-log": read-only file system`（单节点 kind 偶发但不容易察觉） | 未修（需要把"探测根"与"上报给 kubelet 的设备路径"分开：`--dev-root` 不能泄漏进 `DeviceSpec.HostPath`）。e2e 暂时回到单节点，extender 的过滤仍以"不匹配 → Pending"证明；后续单独修 |
+| 3 | e2e 自带的专用调度器缺 `system:volume-scheduler` 与 `extension-apiserver-authentication-reader`，informers 不同步会**静默不调度** | 补上两个绑定；调度器日志可直接看到 `1 model mismatch: pod wants H100*, node reports NVIDIA_A100-SXM4-80GB` |
+
 ### 附：一个必须在上线前处理的命名问题（v0.2 已处理）
 
 评审时 API group 是 `accelerator.example.com`，`example.com` 是 RFC 2606 保留域，出现在生产 CRD 里意味着与其他用同一占位域的工具冲突时无法仲裁。**v0.2 已把 group 改为 `accelerator.ugo.ai`**（CRD 文件、RBAC、webhook、agent 的 profile 写入、样例同步更新）。

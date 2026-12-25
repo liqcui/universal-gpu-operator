@@ -157,9 +157,35 @@ type AcceleratorClusterPolicySpec struct {
 	// +optional
 	Components map[string]ComponentSpec `json:"components,omitempty"`
 
+	// NodeFeature configures the NFD integration. NFD is an external cluster
+	// service: this operator renders a NodeFeatureRule into it, and can
+	// optionally teach the worker which PCI classes to publish.
+	// +optional
+	NodeFeature NodeFeatureSpec `json:"nodeFeature,omitempty"`
+
 	// Vendors overrides per vendor, e.g. {"theader": {"enabled": true}}.
 	// +optional
 	Vendors map[string]VendorSpec `json:"vendors,omitempty"`
+}
+
+// NodeFeatureSpec controls how this operator talks to node-feature-discovery.
+type NodeFeatureSpec struct {
+	// NFDNamespace is where NFD's worker ConfigMap lives. Defaults to
+	// node-feature-discovery, the namespace the upstream manifests use.
+	// +optional
+	NFDNamespace string `json:"nfdNamespace,omitempty"`
+
+	// SyncWorkerConfig merges this operator's PCI requirements (the "03" display
+	// class) into NFD's own nfd-worker-conf ConfigMap.
+	//
+	// OFF by default, because it edits a component this operator does not own:
+	// whoever installs NFD owns that file. It exists for two real cases — an NFD
+	// installed with a narrowed deviceClassWhitelist, and clusters where the admin
+	// wants the GPU operator to keep the GPU-relevant classes current. When off,
+	// the operator still reports the requirement in nodeFeature's status message so
+	// the failure is diagnosable instead of silent.
+	// +optional
+	SyncWorkerConfig bool `json:"syncWorkerConfig,omitempty"`
 }
 
 // VendorSpec is a per-vendor override. New vendors do not change the CRD schema;

@@ -211,6 +211,30 @@ discover 发现 7 张（原 8 张）
 
 这两个 flag 存在的理由和 `--driver-min-version` 一样：**策略里的开关必须与 agent 的实际行为一致**，否则就是又一个"声明了但不生效"的字段（见评审报告）。
 
+### 8.3 NFD 集成：配置从哪来
+
+NFD 是外部服务，本 Operator 只做两件事：发布 `NodeFeatureRule`，以及（可选）把 **display 类 `03`** 合并进
+NFD worker 的 PCI 白名单。
+
+| 项 | 默认 | 说明 |
+|---|---|---|
+| `spec.nodeFeature.syncWorkerConfig` | `false` | **默认关**：改的是别人组件的配置文件，必须显式同意 |
+| `spec.nodeFeature.nfdNamespace` | `node-feature-discovery` | NFD 安装位置；留空按默认 |
+
+关闭时，`nodeFeature=NoLabelledNode` 的消息会直接指出"`sources.pci.deviceClassWhitelist` 必须包含 `03`
+（NFD 默认 `["03","0b40","12"]`）"，让失败可诊断而不是沉默。
+
+打开时的三个实现细节，都是被现实撞出来的：
+
+1. **ConfigMap 名字不是固定的**：kustomize 安装用 `configMapGenerator`，实际叫 `nfd-worker-conf-c2mbm9t788`；
+   Helm 安装则叫 `nfd-worker-conf`。所以名字从 NFD worker 的 DaemonSet 里读（挂载在
+   `/etc/kubernetes/node-feature-discovery` 的那个 volume），而不是猜。
+2. **只改一个键**：以 YAML 节点树编辑，保留管理员的其他键、注释、键序和两空格缩进；已经有 `03` 时不写
+   （幂等，避免 30s 一次的 reconcile 反复触发 NFD 重载）。
+3. **跨命名空间挂 ConfigMap 不存在**：早期版本在本 Operator 命名空间里渲染
+   `accelerator-nfd-worker-conf`，NFD worker 永远挂不到（跨命名空间 volume 不合法），是纯粹的死配置；
+   本版本不再渲染，并会在首次 reconcile 时删除遗留对象。
+
 ### 8.2 标签所有权与升级时的撤回
 
 节点上的 `accelerator.com/managed-labels` 注解记录**本 Operator 写过哪些标签键**（排序后的逗号列表）：

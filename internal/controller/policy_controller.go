@@ -175,6 +175,12 @@ func (r *PolicyReconciler) applyComponent(ctx context.Context, policy *v1alpha1.
 		return status(c.name, v1alpha1.StateError, "ApplyFailed", err.Error())
 	}
 
+	if c.after != nil {
+		if err := c.after(ctx, policy, res); err != nil {
+			return status(c.name, v1alpha1.StateError, "AfterApplyFailed", err.Error())
+		}
+	}
+
 	st, err := c.status(ctx, policy, res)
 	if err != nil {
 		return status(c.name, v1alpha1.StateError, "StatusFailed", err.Error())

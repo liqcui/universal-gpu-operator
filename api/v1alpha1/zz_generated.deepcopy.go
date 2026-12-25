@@ -132,6 +132,7 @@ func (in *AcceleratorClusterPolicySpec) DeepCopyInto(out *AcceleratorClusterPoli
 	in.Compatibility.DeepCopyInto(&out.Compatibility)
 	in.Driver.DeepCopyInto(&out.Driver)
 	out.Scheduling = in.Scheduling
+	out.NodeFeature = in.NodeFeature
 
 	if in.Components != nil {
 		out.Components = make(map[string]ComponentSpec, len(in.Components))
@@ -145,6 +146,22 @@ func (in *AcceleratorClusterPolicySpec) DeepCopyInto(out *AcceleratorClusterPoli
 			out.Vendors[k] = *v.DeepCopy()
 		}
 	}
+}
+
+// DeepCopyInto copies NodeFeatureSpec. All fields are scalars, so a value copy is
+// a deep copy.
+func (in *NodeFeatureSpec) DeepCopyInto(out *NodeFeatureSpec) {
+	*out = *in
+}
+
+// DeepCopy creates a new NodeFeatureSpec.
+func (in *NodeFeatureSpec) DeepCopy() *NodeFeatureSpec {
+	if in == nil {
+		return nil
+	}
+	out := new(NodeFeatureSpec)
+	in.DeepCopyInto(out)
+	return out
 }
 
 // DeepCopy creates a new AcceleratorClusterPolicySpec.

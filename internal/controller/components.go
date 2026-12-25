@@ -95,6 +95,10 @@ type comp struct {
 	deps   []string
 	render func(ctx context.Context, p *v1alpha1.AcceleratorClusterPolicy, r resolved) ([]client.Object, error)
 	status func(ctx context.Context, p *v1alpha1.AcceleratorClusterPolicy, r resolved) (v1alpha1.ComponentStatus, error)
+	// after runs once the component's objects are applied. Used by nodeFeature to
+	// push the PCI requirement into NFD's worker config, which is a write to a
+	// component this operator does not own and therefore has to be explicit.
+	after func(ctx context.Context, p *v1alpha1.AcceleratorClusterPolicy, r resolved) error
 }
 
 // components returns the reconciliation order. The order is the dependency
@@ -105,6 +109,12 @@ func (r *PolicyReconciler) components() []comp {
 			name:   "nodeFeature",
 			render: r.renderNodeFeature,
 			status: r.statusNodeFeature,
+			after: func(ctx context.Context, p *v1alpha1.AcceleratorClusterPolicy, res resolved) error {
+				if err := r.removeLegacyWorkerConfig(ctx, res.namespace); err != nil {
+					return err
+				}
+				return r.syncNFDWorkerConfig(ctx, p)
+			},
 		},
 		{
 			name:   "driver",
@@ -174,22 +184,12 @@ func (r *PolicyReconciler) renderNodeFeature(ctx context.Context, p *v1alpha1.Ac
 		// dependency gate. Skip instead; statusNodeFeature explains why.
 		return nil, nil
 	}
-	whitelist := "03"
-	conf := fmt.Sprintf(`core:
-  sleepInterval: 30s
-sources:
-  pci:
-    deviceClassWhitelist:
-      - "%s"
-    deviceLabelFields:
-      - vendor
-      - device
-`, whitelist)
-
-	cm := BuildConfigMap("accelerator-nfd-worker-conf", res.namespace, "nodeFeature", map[string]string{
-		"nfd-worker.conf": conf,
-	})
-
+	// No worker ConfigMap is rendered. NFD's worker only reads nfd-worker.conf from
+	// its own namespace, so a ConfigMap in ours could never be mounted by it (a
+	// cross-namespace ConfigMap volume does not exist) — it was dead weight, and
+	// worse, it looked like the requirement was being delivered when it was not.
+	// The requirement is now either already met by NFD's default whitelist
+	// (["03","0b40","12"]) or delivered by spec.nodeFeature.syncWorkerConfig.
 	// One rule per vendor, generated from the adapters' own PCIMatch descriptions
 	// (see vendors.MatchDescriber). The controller deliberately holds no PCI vendor
 	// ID table: adding a vendor must not edit this file.
@@ -219,7 +219,6 @@ sources:
 			"name": string(id) + "-accelerator",
 			"labels": map[string]interface{}{
 				resource.LabelDevice: "true",
-				resource.LabelVendor: string(id),
 			},
 			"matchFeatures": []interface{}{map[string]interface{}{
 				"feature": "pci.device",
@@ -245,7 +244,7 @@ sources:
 		"spec": map[string]interface{}{"rules": ruleList},
 	}}
 	rule.SetGroupVersionKind(schema.GroupVersionKind{Group: "nfd.k8s-sigs.io", Version: "v1alpha1", Kind: "NodeFeatureRule"})
-	return []client.Object{cm, rule}, nil
+	return []client.Object{rule}, nil
 }
 
 func (r *PolicyReconciler) statusNodeFeature(ctx context.Context, p *v1alpha1.AcceleratorClusterPolicy, res resolved) (v1alpha1.ComponentStatus, error) {
@@ -278,7 +277,9 @@ func (r *PolicyReconciler) statusNodeFeature(ctx context.Context, p *v1alpha1.Ac
 	}
 	if labelled == 0 {
 		return status("nodeFeature", v1alpha1.StateNotReady, "NoLabelledNode",
-			"no node carries "+resource.LabelDevice+"=true; check that an NFD worker is running and consuming accelerator-nfd-worker-conf"), nil
+			"no node carries "+resource.LabelDevice+"=true; the NodeFeatureRule can only match pci features, so NFD's "+
+				"sources.pci.deviceClassWhitelist must include \""+requiredPCIClass+"\" (its default is [\"03\",\"0b40\",\"12\"]) — "+
+				"if it was narrowed, set spec.nodeFeature.syncWorkerConfig=true, or check that the NFD worker and nfd-master are running"), nil
 	}
 	st := status("nodeFeature", v1alpha1.StateReady, "None", fmt.Sprintf("%d node(s) labelled", labelled))
 	return st, nil

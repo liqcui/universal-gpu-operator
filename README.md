@@ -148,6 +148,11 @@ webhook / agent / extender 从注册表读取。接新卡不需要改核心代�
 某个键不再产出时（例如适配器停止推断 `nvidia.com/mig.strategy`），新进程会把它从节点上删除，
 而不是留下一个永远无人认领的旧标签；只撤回自己记录过的键，别的组件写的同名键不受影响。
 
+`accelerator.com/device` 是 **NFD 的规则标签，只增不减**：实测把 NFD 的 PCI 白名单收窄后
+`feature.node.kubernetes.io/pci-*` 消失，但 `accelerator.com/device=true` 至少在 4 分钟内不会被回收。
+它只用来把 agent 调度到"曾经出现过加速卡"的节点，**不要用它判断硬件现在是否可用**——
+那个判断看 `accelerator.com/installed` / `count` / `ready`（labeler 每周期重算）。
+
 **厂商生态标签**由各适配器的 `Labels()` 追加并与统一标签同轮写入（值走同一套标签值脱敏规则）：
 
 | 厂商 | 标签 |
@@ -167,7 +172,7 @@ webhook / agent / extender 从注册表读取。接新卡不需要改核心代�
 
 | # | 组件 | 何时需要 | 说明 |
 |---|---|---|---|
-| 1 | `nodeFeature` | 总是 | NFD 配置 + 各厂商 PCI ID 的 NodeFeatureRule |
+| 1 | `nodeFeature` | 总是 | 各厂商 PCI ID 的 NodeFeatureRule；可选（`spec.nodeFeature.syncWorkerConfig`，默认关）把 `03` PCI 类合并进 NFD 自己的 `nfd-worker.conf`。NFD 据此打 `accelerator.com/device=true` |
 | 2 | `driver` | 总是 | `mode=validate`（默认，驱动由装机镜像提供）。`mode=managed` 会被**显式拒绝**而不是静默降级（见 P2-2 路线：托管交给 KMM） |
 | 3 | `runtime` | 仅 `NeedsRuntimeHook` 的厂商 | NVIDIA toolkit / 昇腾 runtime；平头哥、AMD、沐曦跳过。**只检测、从不改 containerd 配置**，所以没有 validate/managed 之分。`state: ignored` 会**放行**该厂商（容量照报、Profile 里标 `RuntimeWaived`），适合"我知道缺运行时，先让卡可见" |
 | 4 | `devicePlugin` | 总是 | 资源上报：默认按卡报各厂商原生名（unified 模式则只报聚合名） |

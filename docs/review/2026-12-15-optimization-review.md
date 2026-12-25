@@ -332,6 +332,23 @@ kind 上的验证结果：`PASS=18 FAIL=0`——labeler 禁用后 45s 内标签�
 NFD 缺失时 devicePlugin 仍 Ready、恢复 NFD 后自动回到 Ready，以及一次 `nvidia.com/gpu: 1`
 冒烟 Pod 成功并注入 `/dev/nvidia1` + `NVIDIA_VISIBLE_DEVICES=GPU-…`。
 
+### P1-12　NFD 联调暴露的三个集成缺陷
+
+在 kind 上装真实 NFD（v0.17.2）跑通 `nodeFeature` 链路时发现：
+
+| # | 问题 | 修复 |
+|---|---|---|
+| 1 | 渲染到 `accelerator-system` 的 `accelerator-nfd-worker-conf` **永远不可能被 NFD worker 挂载**（跨命名空间 ConfigMap volume 不合法），是死配置；NFD 默认白名单本就含 `03` | 不再渲染该 ConfigMap，遗留对象在首次 reconcile 删除；`NoLabelledNode` 的消息直接给出白名单要求 |
+| 2 | NFD 的 worker ConfigMap 名字**不固定**（kustomize 追加 hash，Helm 不加），写死 `nfd-worker-conf` 会 `NotFound` | 从 `nfd-worker` DaemonSet 的挂载发现名字与数据键；新增 `spec.nodeFeature.nfdNamespace` |
+| 3 | NFD 规则同时写了 `accelerator.com/vendor`，与 labeler 双写 | 规则只写 `accelerator.com/device=true`，`vendor` 归 labeler |
+
+新增 `spec.nodeFeature.syncWorkerConfig`（默认关）：把 `03` 合并进 NFD 自己的 `nfd-worker.conf`，
+以 YAML 节点树编辑，保留注释/键序/缩进，且幂等。
+
+验证（kind + 真实 NFD）：把白名单收窄成只剩 `0b40` → 打开开关 → 运维的 `0b40`、`sleepInterval`、注释、
+两空格缩进全部保留，`03` 被追加；节点重新获得 `accelerator.com/device=true`；后续 reconcile 不再写
+（resourceVersion 不变）。
+
 ### 附：一个必须在上线前处理的命名问题（v0.2 已处理）
 
 评审时 API group 是 `accelerator.example.com`，`example.com` 是 RFC 2606 保留域，出现在生产 CRD 里意味着与其他用同一占位域的工具冲突时无法仲裁。**v0.2 已把 group 改为 `accelerator.ugo.ai`**（CRD 文件、RBAC、webhook、agent 的 profile 写入、样例同步更新）。

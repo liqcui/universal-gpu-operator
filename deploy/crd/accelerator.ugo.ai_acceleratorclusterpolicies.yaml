@@ -212,6 +212,27 @@ spec:
                           managed is accepted and then explicitly refused by the
                           agent (ADR-0005), so the request fails loudly per node
                           instead of being silently downgraded to validate.
+                nodeFeature:
+                  type: object
+                  description: >-
+                    NFD integration. The operator publishes a NodeFeatureRule and
+                    relies on NFD publishing pci features; these knobs cover the
+                    case where NFD lives elsewhere or was installed with a
+                    narrowed deviceClassWhitelist.
+                  properties:
+                    nfdNamespace:
+                      type: string
+                      description: >-
+                        Namespace holding NFD's nfd-worker-conf ConfigMap.
+                        Defaults to node-feature-discovery.
+                    syncWorkerConfig:
+                      type: boolean
+                      default: false
+                      description: >-
+                        Merge the required PCI display class ("03") into NFD's own
+                        nfd-worker-conf. Off by default because it edits a
+                        component this operator does not own; when off, the
+                        requirement is only reported in nodeFeature's status.
             status:
               type: object
               properties:

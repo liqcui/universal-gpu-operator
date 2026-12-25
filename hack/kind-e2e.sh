@@ -1083,4 +1083,40 @@ EOF
 	sleep 30
 	assert_empty "$(k -n default get pod e2e-ext-nomatch -o jsonpath='{.spec.nodeName}' 2>/dev/null)" \
 		"a model the hardware does not have keeps the pod Pending"
-	if k -n default get pod e2e-ext-nomatch -o jsonpath='{.spec.nodeName}' 2>/dev/null | grep -q .; the                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    
+	if k -n default get pod e2e-ext-nomatch -o jsonpath='{.spec.nodeName}' 2>/dev/null | grep -q .; then
+		bad "the extender let an unmatched model through"
+	else
+		ok "the extender removed every candidate for an unmatched model"
+	fi
+
+	echo "   scheduler log:"
+	k -n "$NS" logs deploy/ugo-extender-scheduler --tail=6 2>/dev/null | sed 's/^/     /'
+fi
+
+# ---------------------------------------------------------------------- summary
+log "summary"
+printf '   PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
+if [ "$FAIL" -gt 0 ]; then
+	printf '   failed:\n'
+	for f in "${FAILED_NAMES[@]}"; do printf '     - %s\n' "$f"; done
+fi
+
+if [ "$TARGET" = "real" ]; then
+	if [ "${UNINSTALL:-0}" = "1" ]; then
+		# The policy owns everything it rendered (owner references), so deleting it is
+		# the documented teardown. CRDs and RBAC are left for the next run.
+		k delete acceleratorclusterpolicy "$POLICY" --ignore-not-found >/dev/null 2>&1
+		k -n "$NS" delete deploy universal-gpu-operator --ignore-not-found >/dev/null 2>&1
+		printf '\n   uninstalled the policy and the manager; the node labels remain until re-labelled\n'
+	else
+		printf '\n   TARGET=real: cluster left running. UNINSTALL=1 tears the policy and manager down.\n'
+	fi
+elif [ "$KEEP" = "1" ]; then
+	printf '\n   cluster %s kept. Inspect with:\n     kubectl get acceleratorclusterpolicy %s -o yaml\n     kubectl get node %s-control-plane --show-labels\n     kind delete cluster --name %s\n' \
+		"$CLUSTER" "$POLICY" "$CLUSTER" "$CLUSTER"
+else
+	log "deleting cluster ${CLUSTER}"
+	kind delete cluster --name "$CLUSTER" >/dev/null 2>&1
+fi
+
+[ "$FAIL" -eq 0 ]

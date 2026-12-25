@@ -346,6 +346,7 @@ GPU_MODEL="NVIDIA A100-SXM4-80GB" GPU_COUNT=2 hack/kind-e2e.sh
 - **宿主的 `HTTP_PROXY` 指向 127.0.0.1** 时，kind 节点继承它但那个地址在节点网络里不可达，
   所有镜像拉取失败；脚本会在创建节点时剥离它。
 
+
 **当前状态（如实说明）**：代码已用 Go 1.24 编译、vet、测试通过（`go.sum` 已提交，构建可复现；`go.mod` 目标版本仍为 1.22）。
 版本 **v0.4**（本地构建；本轮未推送镜像，最近已推送版本为 v0.3）。
 
@@ -402,6 +403,19 @@ MIG 区分 capable 与 active。详见 [NVIDIA 只读验证报告](docs/review/2
    本 Operator 只校验驱动并提供设备/环境变量/标签/指标。
 
 ---
+
+### 8.2 WSL 里验不了什么（实测结论）
+
+这台开发机是 WSL2 + RTX 5060 Laptop（驱动 591.76，`/dev/dxg` 10:258）。逐项结论：
+
+| 项 | WSL 结论 | 证据 |
+|---|---|---|
+| GPU 在容器里能用（NVML/CUDA） | **宿主 container 可以**：`docker run --gpus all nvidia/cuda:12.4.0-base nvidia-smi` 返回真实型号/显存/算力；`nvidia-ctk cdi generate` 能产出真实 CDI spec（`nvidia.com/gpu`，deviceNode `/dev/dxg`） | 实跑通过 |
+| GPU 在 **kind 节点/Pod** 里能用 | **不可以**：把 `/dev/dxg` + `/usr/lib/wsl/lib` 通过 kind `extraMounts` 挂进节点后，节点内 `nvidia-smi` 报 `Failed to initialize NVML: GPU access blocked by the operating system`（节点是 privileged）。这是 WSL2 对嵌套容器的限制，不是本 Operator 的路径问题 | 实跑失败 |
+| MIG | **不可以**：消费级 5060 不支持 MIG（`mig.mode.current=N/A`），只能验证 `mig.capable=false` 的负向分支 | nvidia-smi 查询 |
+| CDI 分配路径 | **部分**：spec 生成是真的；注入依赖运行时可用的真实设备，而设备在嵌套容器里不可用，因此"注入后能用"验不了。可验证的是"有 spec → 适配器按 UUID 选中 CDI 名 → 运行时注入设备节点"这一段 | 代码 + 上述限制 |
+
+要验这几项需要**真正的 GPU 节点**（裸金属或 Linux 宿主 + GPU 直通）：那边不需要任何模拟，`hack/kind-e2e.sh` 里的 fixture 段可以跳过，冒烟 Pod 直接跑 `nvidia-smi`。
 
 ## 9. 许可证
 

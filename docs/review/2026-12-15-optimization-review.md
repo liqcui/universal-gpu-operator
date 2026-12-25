@@ -359,6 +359,19 @@ NFD 缺失时 devicePlugin 仍 Ready、恢复 NFD 后自动回到 Ready，以及
 | 2 | **读宿主 `/dev` 只读挂到 `/dev` 会与 kubelet 的 `/dev/termination-log` 挂载冲突**：多节点集群里 labeler 反复 `error mounting ".../dev/termination-log": read-only file system`（单节点 kind 偶发但不容易察觉） | 未修（需要把"探测根"与"上报给 kubelet 的设备路径"分开：`--dev-root` 不能泄漏进 `DeviceSpec.HostPath`）。e2e 暂时回到单节点，extender 的过滤仍以"不匹配 → Pending"证明；后续单独修 |
 | 3 | e2e 自带的专用调度器缺 `system:volume-scheduler` 与 `extension-apiserver-authentication-reader`，informers 不同步会**静默不调度** | 补上两个绑定；调度器日志可直接看到 `1 model mismatch: pod wants H100*, node reports NVIDIA_A100-SXM4-80GB` |
 
+### P1-14　WSL 上各验证项的边界（实测）
+
+在 WSL2 + RTX 5060 Laptop 上逐项实测，结论写进 README §8.2，这里只记证据：
+
+| 尝试 | 结果 |
+|---|---|
+| 宿主 `docker run --gpus all nvidia/cuda:12.4.0-base nvidia-smi` | ✅ 真实型号/显存/算力 |
+| `nvidia-ctk cdi generate --device-name-strategy=uuid --disable-hooks=all` | ✅ 真实 spec（`nvidia.com/gpu`，`/dev/dxg`，按 UUID 命名） |
+| kind 节点 `extraMounts` 挂 `/dev/dxg` + `/usr/lib/wsl`，节点内跑 nvidia-smi | ❌ `Failed to initialize NVML: GPU access blocked by the operating system` |
+| MIG | ❌ 消费卡无 MIG（`mig.capable=false` 是唯一可验证的分支） |
+
+所以"在 kind 的 Pod 里用真实 NVML/CUDA"在 WSL 上不可验证；这部分要放到真 GPU 节点。原本尝试的 `WSL_GPU=1` 模式因此**没有提交**，避免留一个注定失败的模式。
+
 ### 附：一个必须在上线前处理的命名问题（v0.2 已处理）
 
 评审时 API group 是 `accelerator.example.com`，`example.com` 是 RFC 2606 保留域，出现在生产 CRD 里意味着与其他用同一占位域的工具冲突时无法仲裁。**v0.2 已把 group 改为 `accelerator.ugo.ai`**（CRD 文件、RBAC、webhook、agent 的 profile 写入、样例同步更新）。

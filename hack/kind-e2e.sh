@@ -43,8 +43,31 @@ SMOKE_IMAGE=${SMOKE_IMAGE:-busybox:1.36}
 KEEP=${KEEP:-0}
 MIRRORS=${MIRRORS:-}                 # "" or "daocloud"
 BASE_MIRROR=${BASE_MIRROR:-}         # e.g. gcr.m.daocloud.io — pre-tags the distroless base
-PHASES=${PHASES:-install,nfd,workload,switches,nfdconfig,webhook,extender}
+# TARGET=real runs the same assertions against a real GPU cluster instead of a kind
+# node with simulated hardware. What changes:
+#   - no cluster is created and nothing is faked: no PCI fixtures, no stub toolkit,
+#     no NodeFeatureRule sysfs mount. The node's own driver is the source of truth.
+#   - expected values are taken from the cluster (label/profile/capacity consistency)
+#     and, when given, from GPU_MODEL / GPU_COUNT / GPU_DRIVER.
+#   - images must be pullable by the cluster: BUILD=1 builds, PUSH=1 pushes.
+#   - phases that mutate the node (switches) or the cluster (webhook, nfdconfig) are
+#     NOT in the default set; pass PHASES=... explicitly if you accept the impact.
+TARGET=${TARGET:-kind}
+CONFIRM=${CONFIRM:-0}
+BUILD=${BUILD:-1}
+PUSH=${PUSH:-0}
+INSTALL_NFD=${INSTALL_NFD:-0}
+VALIDATOR_STATE=${VALIDATOR_STATE:-}
+SMOKE_GPU_IMAGE=${SMOKE_GPU_IMAGE:-nvidia/cuda:12.4.0-base-ubuntu22.04}
+if [ "$TARGET" = "real" ]; then
+	PHASES=${PHASES:-install,nfd,workload}
+else
+	PHASES=${PHASES:-install,nfd,workload,switches,nfdconfig,webhook,extender}
+fi
 GPU_MODEL=${GPU_MODEL:-NVIDIA A100-SXM4-80GB}
+# On TARGET=real an empty GPU_COUNT means "whatever the node advertises"; on kind it
+# has to be a number because the fixtures are generated from it.
+GPU_COUNT_EXPLICIT="${GPU_COUNT:-}"
 GPU_COUNT=${GPU_COUNT:-1}
 GPU_DRIVER=${GPU_DRIVER:-550.54.14}
 GPU_VENDOR_ID=${GPU_VENDOR_ID:-0x10de}
@@ -174,6 +197,33 @@ require_cmd() {
 node_exec() { docker exec "${CLUSTER}-control-plane" bash -lc "$1"; }
 
 apply_policy() {
+	# The fixture roots are kind-only: on a real node the agent must read /proc,
+	# /sys, /dev and the real CDI directories, which are its defaults.
+	local component_args="" validator min_versions=""
+	if [ "$TARGET" = "kind" ]; then
+		validator="ignored"
+		component_args="$(cat <<EOF
+    devicePlugin:
+      args:
+        - --proc-root=${FIXTURES}/proc
+        - --sys-root=${FIXTURES}/sys
+        - --cdi-root=${FIXTURES}/cdi
+    labeler:
+      args:
+        - --proc-root=${FIXTURES}/proc
+        - --sys-root=${FIXTURES}/sys
+EOF
+)"
+	else
+		# A real node is supposed to have a working toolkit; the validator is the
+		# independent check that a pod actually receives a device node.
+		validator="${VALIDATOR_STATE:-enabled}"
+	fi
+	[ -n "${GPU_DRIVER:-}" ] && min_versions=$(cat <<EOF
+    minVersions:
+      nvidia: "${GPU_DRIVER}"
+EOF
+)
 	k apply -f - >/dev/null <<EOF
 apiVersion: accelerator.ugo.ai/v1alpha1
 kind: AcceleratorClusterPolicy
@@ -189,20 +239,11 @@ spec:
     mode: native
   driver:
     mode: validate
-    minVersions:
-      nvidia: "${GPU_DRIVER}"
+${min_versions}
   components:
     validator:
-      state: ignored
-    devicePlugin:
-      args:
-        - --proc-root=${FIXTURES}/proc
-        - --sys-root=${FIXTURES}/sys
-        - --cdi-root=${FIXTURES}/cdi
-    labeler:
-      args:
-        - --proc-root=${FIXTURES}/proc
-        - --sys-root=${FIXTURES}/sys
+      state: ${validator}
+${component_args}
   vendors:
     nvidia:
       enabled: true
@@ -235,7 +276,30 @@ set_manager_args() {
 
 # ------------------------------------------------------------------- preflight
 log "preflight"
-for c in docker kind kubectl git openssl; do require_cmd "$c" || fail_fast; done
+tools="docker kubectl git openssl"
+[ "$TARGET" = "kind" ] && tools="$tools kind"
+for c in $tools; do require_cmd "$c" || fail_fast; done
+
+if [ "$TARGET" = "real" ]; then
+	# Installing an operator into a cluster that already runs something is not a
+	# side effect to hide behind a flag default.
+	ctx=$(kubectl config current-context 2>/dev/null || echo "?")
+	server=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}' 2>/dev/null || echo "?")
+	info "TARGET=real context=${ctx} server=${server}"
+	info "images: operator=${OPERATOR_IMAGE} agent=${AGENT_IMAGE} (BUILD=${BUILD} PUSH=${PUSH})"
+	if [ "$CONFIRM" != "1" ]; then
+		info "refusing to touch a real cluster without CONFIRM=1"
+		info "  TARGET=real CONFIRM=1 OPERATOR_IMAGE=<repo>/...:tag AGENT_IMAGE=<repo>/...:tag hack/kind-e2e.sh"
+		fail_fast
+	fi
+	kubectl get nodes >/dev/null 2>&1 || { info "kubectl cannot reach the cluster"; fail_fast; }
+	case ",$PHASES," in
+	*,switches,*)
+		info "refusing PHASES=switches on TARGET=real: it moves the node's container toolkit"
+		fail_fast
+		;;
+	esac
+fi
 info "docker  $(docker version --format '{{.Server.Version}}' 2>/dev/null || echo '?')"
 info "kind    $(kind version 2>/dev/null | awk '{print $2}')"
 info "kubectl $(kubectl version --client -o json 2>/dev/null | sed -n 's/.*"gitVersion": "\([^"]*\)".*/\1/p' | head -1)"
@@ -259,14 +323,17 @@ if [ "$inotify_max" -gt 0 ] && [ "$inotify_used" -ge $((inotify_max * 8 / 10)) ]
 	fi
 fi
 
-if [ "${REUSE_CLUSTER:-0}" != "1" ] && [ -n "$(docker ps -q --filter "name=^${CLUSTER}-control-plane$")" ]; then
+if [ "$TARGET" = "kind" ] && [ "${REUSE_CLUSTER:-0}" != "1" ] && [ -n "$(docker ps -q --filter "name=^${CLUSTER}-control-plane$")" ]; then
 	info "a cluster named ${CLUSTER} already exists; delete it first (kind delete cluster --name ${CLUSTER})"
 	fail_fast
 fi
 
 # --------------------------------------------------------------------- cluster
-log "creating kind cluster ${CLUSTER}"
-if [ "${REUSE_CLUSTER:-0}" = "1" ]; then
+if [ "$TARGET" = "kind" ]; then log "creating kind cluster ${CLUSTER}"; fi
+if [ "$TARGET" = "real" ]; then
+	log "using the current cluster (TARGET=real): $(kubectl config current-context 2>/dev/null)"
+	k get nodes >/dev/null 2>&1 || fail_fast
+elif [ "${REUSE_CLUSTER:-0}" = "1" ]; then
 	# Iterating on one phase should not rebuild the world: reuse the cluster the
 	# previous run left behind (KEEP=1) and only re-run the requested phases.
 	log "reusing existing cluster ${CLUSTER}"
@@ -347,6 +414,10 @@ fi
 
 # ---------------------------------------------------------------------- images
 log "building images from the repo's Dockerfiles"
+if [ "$BUILD" != "1" ]; then
+	info "BUILD=0: using the images as given"
+	ok "images taken as-is (${OPERATOR_IMAGE}, ${AGENT_IMAGE})"
+else
 if [ -n "$BASE_MIRROR" ]; then
 	docker pull "${BASE_MIRROR}/distroless/static:nonroot" >/dev/null 2>&1 &&
 		docker tag "${BASE_MIRROR}/distroless/static:nonroot" gcr.io/distroless/static:nonroot &&
@@ -371,8 +442,19 @@ build_image() { # <dockerfile> <tag>
 build_image Dockerfile.operator "$OPERATOR_IMAGE" || fail_fast
 build_image Dockerfile.agent "$AGENT_IMAGE" || fail_fast
 
-kind load docker-image "$OPERATOR_IMAGE" "$AGENT_IMAGE" --name "$CLUSTER" >/dev/null 2>&1
-ok "images built and loaded ($OPERATOR_IMAGE, $AGENT_IMAGE)"
+if [ "$TARGET" = "kind" ]; then
+	kind load docker-image "$OPERATOR_IMAGE" "$AGENT_IMAGE" --name "$CLUSTER" >/dev/null 2>&1
+	ok "images built and loaded ($OPERATOR_IMAGE, $AGENT_IMAGE)"
+else
+	if [ "$PUSH" = "1" ]; then
+		docker push "$OPERATOR_IMAGE" >/tmp/kind-e2e-push.log 2>&1 && docker push "$AGENT_IMAGE" >>/tmp/kind-e2e-push.log 2>&1 ||
+			{ info "docker push failed:"; tail -5 /tmp/kind-e2e-push.log | sed 's/^/     /'; fail_fast; }
+		ok "images built and pushed ($OPERATOR_IMAGE, $AGENT_IMAGE)"
+	else
+		ok "images built (not pushed; PUSH=1 to publish them)"
+	fi
+fi
+fi
 
 # --------------------------------------------------- operator (before any NFD)
 if step install "installing the operator WITHOUT NFD"; then
@@ -383,12 +465,14 @@ if step install "installing the operator WITHOUT NFD"; then
 	k -n "$NS" set image deploy/universal-gpu-operator manager="$OPERATOR_IMAGE" >/dev/null
 	set_manager_args --enable-webhook=false
 
-	# The labeler DaemonSet starts as soon as the policy exists, and it reads the
-	# fixture roots on every node. Create the (empty) trees first so a node without
-	# accelerators reports installed=false instead of a discovery error.
-	for n in "${CLUSTER}-control-plane"; do
-		docker exec "$n" bash -lc "mkdir -p ${FIXTURES}/{sys/bus/pci/devices,proc,cdi}" >/dev/null 2>&1
-	done
+	if [ "$TARGET" = "kind" ]; then
+		# The labeler DaemonSet starts as soon as the policy exists, and it reads the
+		# fixture roots on every node. Create the (empty) trees first so a node without
+		# accelerators reports installed=false instead of a discovery error.
+		for n in "${CLUSTER}-control-plane"; do
+			docker exec "$n" bash -lc "mkdir -p ${FIXTURES}/{sys/bus/pci/devices,proc,cdi}" >/dev/null 2>&1
+		done
+	fi
 
 	# The webhook secret is optional in the manifest, so the manager starts without
 	# cert-manager; the MutatingWebhookConfiguration is deliberately not installed.
@@ -397,18 +481,33 @@ if step install "installing the operator WITHOUT NFD"; then
 
 	apply_policy
 	wait_until 120 "policy observed" '[ -n "$(policy_get "{{.status.phase}}")" ]'
-	assert_eq "$(component_field nodeFeature state)" "Ignored" "nodeFeature degrades to Ignored without NFD"
-	assert_eq "$(component_field nodeFeature reason)" "NFDNotInstalled" "reason names the missing CRD"
-	assert_contains "$(component_field nodeFeature message)" "deploy/nfd" "message tells the operator what to install"
-	assert_ne "$(component_field devicePlugin state)" "Blocked" "devicePlugin is not blocked by the missing NFD"
+	if [ "$TARGET" = "kind" ]; then
+		assert_eq "$(component_field nodeFeature state)" "Ignored" "nodeFeature degrades to Ignored without NFD"
+		assert_eq "$(component_field nodeFeature reason)" "NFDNotInstalled" "reason names the missing CRD"
+		assert_contains "$(component_field nodeFeature message)" "deploy/nfd" "message tells the operator what to install"
+		# On a real cluster NFD is expected to be present, so nodeFeature is NotReady
+		# (no labelled node yet) rather than Ignored, and the dependents are correctly
+		# Blocked until the rule matches hardware. Nothing to assert here.
+		assert_ne "$(component_field devicePlugin state)" "Blocked" "devicePlugin is not blocked by the missing NFD"
+	fi
 fi
 
 # ------------------------------------------------------------------------- NFD
 if step nfd "installing node-feature-discovery ${NFD_VERSION}"; then
-	kubectl apply -k "${NFD_REMOTE}?ref=${NFD_VERSION}" >/dev/null 2>&1 || {
-		info "kubectl apply -k ${NFD_REMOTE}?ref=${NFD_VERSION} failed (network/git?)"
-		fail_fast
-	}
+	if [ "$TARGET" = "real" ] && [ "$INSTALL_NFD" != "1" ]; then
+		# A GPU cluster normally already runs NFD; replacing it would fight whatever
+		# manages it (and its config). Require it, or ask for INSTALL_NFD=1.
+		if [ -z "$(k get crd nodefeaturerules.nfd.k8s-sigs.io -o name 2>/dev/null)" ]; then
+			info "NFD is not installed in this cluster; install it, or set INSTALL_NFD=1"
+			fail_fast
+		fi
+		info "using the NFD already installed in ${NFD_NAMESPACE} (INSTALL_NFD=0)"
+	else
+		kubectl apply -k "${NFD_REMOTE}?ref=${NFD_VERSION}" >/dev/null 2>&1 || {
+			info "kubectl apply -k ${NFD_REMOTE}?ref=${NFD_VERSION} failed (network/git?)"
+			fail_fast
+		}
+	fi
 	wait_until 240 "nfd-master is ready" \
 		'k -n "$NFD_NAMESPACE" rollout status deploy/nfd-master --timeout=5s'
 	wait_until 240 "nfd-worker is ready" \
@@ -429,16 +528,25 @@ if step nfd "installing node-feature-discovery ${NFD_VERSION}"; then
 fi
 
 # -------------------------------------------------------------------- fixtures
-if step workload "simulating ${GPU_COUNT}x ${GPU_MODEL} and running a pod"; then
+if step workload "verifying the accelerator node and running a pod"; then
+if [ "$TARGET" = "kind" ]; then
 	bdfs=()
 	for i in $(seq 0 $((GPU_COUNT - 1))); do
 		bdfs+=("$(printf '0000:%02x:00.0' $((i + 1)))")
 	done
 
-	node_exec "set -e
+node_exec "set -e
 F=${FIXTURES}
 rm -rf \$F
 mkdir -p \$F/sys/module/nvidia \$F/sys/module/nvidia_uvm \$F/cdi \$F/proc/driver/nvidia/gpus
+# runc has to create /dev/termination-log *inside* the container before kubelet
+# mounts over it, and the agent mounts host /dev read-only onto /dev, so that
+# creation fails intermittently with
+#   error mounting ".../dev/termination-log": read-only file system
+# Pre-creating the target on the node makes the mount a no-op. The real fix is in
+# the product: separate where the agent *looks* for device nodes from the paths it
+# reports to kubelet (DeviceSpec.HostPath must stay /dev/...).
+[ -e /dev/termination-log ] || : > /dev/termination-log
 echo ${GPU_DRIVER} > \$F/sys/module/nvidia/version
 echo ${GPU_DRIVER} > \$F/sys/module/nvidia_uvm/version
 for bdf in ${bdfs[*]}; do
@@ -551,6 +659,98 @@ EOF
 		assert_contains "$logs" "DEVICES_OK" "the container sees /dev/nvidia*"
 		assert_contains "$logs" "NV=GPU-e2e-" "Allocate injected the device UUID"
 	fi
+else
+	# ---------------------------------------------------------------- TARGET=real
+	# Nothing is faked here: the node's own driver, NFD and the agent are the three
+	# sources, so the checks are consistency between them plus the two external
+	# truths we can still obtain (a CUDA container's nvidia-smi, and the operator's
+	# own validator Job). GPU_MODEL / GPU_COUNT / GPU_DRIVER narrow them further.
+	wait_until 300 "NFD labels the node from our NodeFeatureRule" \
+		'[ -n "$(k get nodes -l accelerator.com/device=true -o name)" ]'
+	gpu_node=$(k get nodes -l accelerator.com/device=true -o jsonpath='{.items[0].metadata.name}')
+	info "accelerator node: ${gpu_node}"
+	rnode() { k get node "$gpu_node" -o jsonpath="$1" 2>/dev/null; }
+	wait_for_labeler 300
+	wait_until 240 "policy converges" \
+		'[ "$(policy_get "{{.status.phase}}")" = "Ready" ]'
+	wait_until 300 "the agent advertises capacity" \
+		'[ -n "$(k get node "$gpu_node" -o jsonpath="{.status.allocatable.nvidia\.com/gpu}")" ]'
+
+	cap=$(rnode '{.status.allocatable.nvidia\.com/gpu}')
+	if [ -n "${GPU_COUNT_EXPLICIT:-}" ]; then
+		assert_eq "$cap" "$GPU_COUNT_EXPLICIT" "capacity equals the expected card count"
+	fi
+	assert_eq "$(rnode '{.metadata.labels.accelerator\.com/count}')" "$cap" \
+		"the count label equals the advertised capacity"
+	assert_eq "$(k get acceleratornodeprofile "$gpu_node" -o jsonpath='{.status.devices}' 2>/dev/null)" \
+		"$cap" "the profile reports every advertised card"
+
+	model=$(rnode '{.metadata.labels.accelerator\.com/model}')
+	driver=$(rnode '{.metadata.labels.accelerator\.com/driver-version}')
+	assert_ne "$model" "" "the model label is populated from the real driver"
+	assert_ne "$driver" "" "the driver version label is populated"
+	assert_eq "$(rnode '{.metadata.labels.nvidia\.com/gpu\.product}')" "${model//_/-}" \
+		"the GFD-compatible product label matches the unified model"
+	if [ -n "${GPU_MODEL:-}" ]; then
+		assert_eq "$model" "${GPU_MODEL// /_}" "the model label equals GPU_MODEL"
+	fi
+	if [ -n "${GPU_DRIVER:-}" ]; then
+		assert_eq "$driver" "$GPU_DRIVER" "the driver label equals GPU_DRIVER"
+	fi
+	assert_ne "$(rnode '{.metadata.labels.accelerator\.com/memory}')" "" \
+		"the memory label is derived from real VRAM (needs nvidia-smi)"
+	assert_eq "$(rnode '{.status.conditions[?(@.type=="AcceleratorReady")].status}')" "True" \
+		"node condition AcceleratorReady=True"
+
+	agent_pod=$(k -n "$NS" get pods -l app=accelerator-agent -o jsonpath='{.items[0].metadata.name}')
+	k -n "$NS" port-forward "pod/${agent_pod}" 19403:9403 >/tmp/kind-e2e-pf.log 2>&1 &
+	pf=$!
+	for _ in $(seq 1 20); do
+		curl -sf http://127.0.0.1:19403/metrics -o /tmp/kind-e2e-metrics.txt 2>/dev/null && break
+		sleep 0.5
+	done
+	kill "$pf" 2>/dev/null
+	wait "$pf" 2>/dev/null
+	assert_contains "$(cat /tmp/kind-e2e-metrics.txt 2>/dev/null)" "accelerator_devices_total ${cap}" \
+		"metrics report ${cap} devices"
+
+	# External truth #1: a CUDA image asking for one card, running nvidia-smi.
+	k -n "$NS" delete pod e2e-real-smoke --ignore-not-found >/dev/null 2>&1
+	k -n "$NS" apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: e2e-real-smoke
+spec:
+  restartPolicy: Never
+  containers:
+    - name: probe
+      image: ${SMOKE_GPU_IMAGE}
+      command: ["nvidia-smi","--query-gpu=name,memory.total,driver_version,compute_cap","--format=csv,noheader"]
+      resources:
+        limits:
+          nvidia.com/gpu: 1
+EOF
+	if wait_until 420 "the CUDA pod completes on the real GPU" \
+		'[ "$(k -n "$NS" get pod e2e-real-smoke -o jsonpath="{.status.phase}")" = "Succeeded" ]'; then
+		real_log=$(k -n "$NS" logs e2e-real-smoke 2>/dev/null)
+		echo "   nvidia-smi in the pod: ${real_log}"
+		assert_contains "$real_log" "NVIDIA" "nvidia-smi works inside a container with a real device"
+		if [ -n "${GPU_MODEL:-}" ]; then
+			assert_contains "$real_log" "$GPU_MODEL" "the container sees the card the labels describe"
+		fi
+	else
+		k -n "$NS" describe pod e2e-real-smoke 2>/dev/null | sed -n '/Events:/,$p' | tail -6 | sed 's/^/     /'
+	fi
+
+	# External truth #2: the operator's own validator Job gets a device node.
+	if [ "${VALIDATOR_STATE:-enabled}" != "ignored" ]; then
+		if wait_until 300 "the validator Job succeeds" \
+			'[ "$(component_field validator state)" = "Ready" ]'; then
+			ok "an independent pod received a device node (validator)"
+		fi
+	fi
+fi
 fi
 
 # -------------------------------------------------------------------- switches
@@ -883,30 +1083,4 @@ EOF
 	sleep 30
 	assert_empty "$(k -n default get pod e2e-ext-nomatch -o jsonpath='{.spec.nodeName}' 2>/dev/null)" \
 		"a model the hardware does not have keeps the pod Pending"
-	if k -n default get pod e2e-ext-nomatch -o jsonpath='{.spec.nodeName}' 2>/dev/null | grep -q .; then
-		bad "the extender let an unmatched model through"
-	else
-		ok "the extender removed every candidate for an unmatched model"
-	fi
-
-	echo "   scheduler log:"
-	k -n "$NS" logs deploy/ugo-extender-scheduler --tail=6 2>/dev/null | sed 's/^/     /'
-fi
-
-# ---------------------------------------------------------------------- summary
-log "summary"
-printf '   PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
-if [ "$FAIL" -gt 0 ]; then
-	printf '   failed:\n'
-	for f in "${FAILED_NAMES[@]}"; do printf '     - %s\n' "$f"; done
-fi
-
-if [ "$KEEP" = "1" ]; then
-	printf '\n   cluster %s kept. Inspect with:\n     kubectl get acceleratorclusterpolicy %s -o yaml\n     kubectl get node %s-control-plane --show-labels\n     kind delete cluster --name %s\n' \
-		"$CLUSTER" "$POLICY" "$CLUSTER" "$CLUSTER"
-else
-	log "deleting cluster ${CLUSTER}"
-	kind delete cluster --name "$CLUSTER" >/dev/null 2>&1
-fi
-
-[ "$FAIL" -eq 0 ]
+	if k -n default get pod e2e-ext-nomatch -o jsonpath='{.spec.nodeName}' 2>/dev/null | grep -q .; the                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    

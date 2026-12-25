@@ -417,6 +417,37 @@ MIG 区分 capable 与 active。详见 [NVIDIA 只读验证报告](docs/review/2
 
 要验这几项需要**真正的 GPU 节点**（裸金属或 Linux 宿主 + GPU 直通）：那边不需要任何模拟，`hack/kind-e2e.sh` 里的 fixture 段可以跳过，冒烟 Pod 直接跑 `nvidia-smi`。
 
+### 8.3 对真实 GPU 集群跑同一套断言（TARGET=real）
+
+```bash
+TARGET=real CONFIRM=1 \
+  OPERATOR_IMAGE=<registry>/universal-gpu-operator:<tag> \
+  AGENT_IMAGE=<registry>/accelerator-agent:<tag> \
+  BUILD=0 hack/kind-e2e.sh
+```
+
+与 kind 模式的区别：
+
+| 项 | kind | real |
+|---|---|---|
+| 集群 | 现建现删 | 用当前 kubecontext（不建不删，需 `CONFIRM=1`） |
+| 硬件事实 | fixture 写入节点 | 节点自己的驱动，无任何模拟 |
+| NFD | 现场安装 | 要求已装（`INSTALL_NFD=1` 才会安装） |
+| agent 参数 | `--sys-root/--proc-root/--cdi-root` 指 fixture | 用默认值（`/sys`、`/proc`、`/dev`、`/var/run/cdi:/etc/cdi`） |
+| 镜像 | 本地 build + kind load | `BUILD=1` 构建、`PUSH=1` 推送 |
+| validator | `ignored` | 默认 `enabled`：Job 能拿到设备节点才算过 |
+| 断言 | 与固定期望值比较 | 标签/Profile/容量/指标互相一致；给了 `GPU_MODEL`/`GPU_COUNT`/`GPU_DRIVER` 时再与真值比对 |
+| 默认 phases | 全部 | `install,nfd,workload`（`switches` 会动节点 toolkit，`webhook`/`nfdconfig` 动集群，需显式指定） |
+| 收尾 | 删 kind 集群 | 不动集群；`UNINSTALL=1` 删 policy 与 manager |
+
+真机模式额外拿两个**外部真值**：一个 CUDA 容器跑 `nvidia-smi`（`SMOKE_GPU_IMAGE`，默认 `nvidia/cuda:12.4.0-base`），以及 Operator 自己的 validator Job。
+这两条是 kind 里不可能通过的，也是 `TARGET=real` 存在的理由。
+
+> 验证状态：`install`、`nfd` 两个阶段已在本机（kind 集群 + 真实 NFD）以 `TARGET=real` 跑通；
+> `workload` 阶段的 GPU 真值断言尚未在真机上执行过——它需要的正是真卡。
+> 试图用「在节点里 bind-mount 覆盖 `/sys`」来伪造真机是行不通的：那会把 NFD/agent 看到的
+> `/host-sys` 一起遮住（实测 `readdirent /host-sys/bus/pci/devices: no such file`）。
+
 ## 9. 许可证
 
 Apache-2.0。

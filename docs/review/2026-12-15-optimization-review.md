@@ -372,6 +372,22 @@ NFD 缺失时 devicePlugin 仍 Ready、恢复 NFD 后自动回到 Ready，以及
 
 所以"在 kind 的 Pod 里用真实 NVML/CUDA"在 WSL 上不可验证；这部分要放到真 GPU 节点。原本尝试的 `WSL_GPU=1` 模式因此**没有提交**，避免留一个注定失败的模式。
 
+### P1-15　TARGET=real：真机模式的边界与已知限制
+
+新增 `TARGET=real`，用当前 kubecontext 跑与 kind 相同的断言，不创建集群、不做任何模拟：
+
+- 不建集群、不写 fixture、不装 NFD（默认要求已装），agent 用默认根（`/sys`、`/proc`、`/dev`）。
+- 断言改为**一致性**：标签 ↔ Profile ↔ 容量 ↔ 指标互相印证；给了 `GPU_MODEL/COUNT/DRIVER` 才与真值比对。
+- 两个 kind 里不可能通过的外部真值：CUDA 容器里的 `nvidia-smi`、Operator 自带的 validator Job。
+- `switches` 阶段会移动节点上的 toolkit、`webhook`/`nfdconfig` 会改集群对象，因此**不在 real 的默认 phases 里**。
+- 安全门禁：`CONFIRM=1` 才动真集群；`UNINSTALL=1` 才删 policy/manager。
+
+已验证：在 kind 集群上用 `TARGET=real` 跑通了 `install` 与 `nfd` 两个阶段（NFD 复用已装实例、
+NodeFeatureRule 正常下发）。`workload` 的 GPU 真值断言未执行——它需要真卡。
+
+顺带否掉一条捷径：不能用「在节点里 bind-mount 覆盖 `/sys`」伪造真机，那会把所有 pod 眼中的
+`/host-sys` 一起遮住（实测 `readdirent /host-sys/bus/pci/devices: no such file`）。
+
 ### 附：一个必须在上线前处理的命名问题（v0.2 已处理）
 
 评审时 API group 是 `accelerator.example.com`，`example.com` 是 RFC 2606 保留域，出现在生产 CRD 里意味着与其他用同一占位域的工具冲突时无法仲裁。**v0.2 已把 group 改为 `accelerator.ugo.ai`**（CRD 文件、RBAC、webhook、agent 的 profile 写入、样例同步更新）。

@@ -39,6 +39,10 @@ type Config struct {
 	ProcRoot        string
 	SDKPath         string
 	MetricsAddr     string
+	// CDIRoot is where the container runtime looks for CDI specs. Adapters that
+	// can express allocation through CDI (NVIDIA) read it here; empty disables
+	// the CDI path and leaves raw device nodes as the only option.
+	CDIRoot string
 	// PodResourcesSocket is kubelet's PodResources API unix socket. Empty or
 	// absent disables pod/allocation metrics; it never blocks discovery.
 	PodResourcesSocket string
@@ -81,6 +85,7 @@ func DefaultConfig() Config {
 		SysRoot:            "/sys",
 		ProcRoot:           "/proc",
 		MetricsAddr:        ":9403",
+		CDIRoot:            "/var/run/cdi:/etc/cdi",
 		PodResourcesSocket: "/var/lib/kubelet/pod-resources/kubelet.sock",
 		Period:             15 * time.Second,
 		UnifiedResource:    resource.Unified,
@@ -237,6 +242,7 @@ func (a *Agent) evaluate(ctx context.Context, snap *discovery.Snapshot) []Vendor
 			SysRoot:   a.cfg.SysRoot,
 			ProcRoot:  a.cfg.ProcRoot,
 			SMIPath:   a.cfg.SDKPath,
+			CDIRoot:   a.cfg.CDIRoot,
 		}
 
 		driverProvider := v.Driver()

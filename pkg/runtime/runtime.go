@@ -33,17 +33,25 @@ func (None) Ensure(ctx context.Context, in vendors.RuntimeInput) (vendors.Runtim
 	return None{}.Detect(ctx, in)
 }
 
-// BinaryChecker verifies that a vendor runtime binary exists on the host.
+// BinaryChecker verifies that a vendor runtime integration exists on the host.
 //
-// Existence is a necessary but not sufficient condition: the runtime also has to
-// be registered as a handler in the container runtime config. Checking
-// containerd's effective config requires shelling out to `containerd config
-// dump`, which is expensive and version-fragile, so it is left to the validator
-// Job and to `accelerator-doctor`. BinaryCheck covers the 90% case: the package
-// is not installed at all.
+// Existence is a necessary but not sufficient condition: a runtime also has to
+// be registered in the container runtime config. Checking containerd's effective
+// config requires shelling out to `containerd config dump`, which is expensive
+// and version-fragile, so it is left to the validator Job and to
+// `accelerator-doctor`.
+//
+// ReadyPaths is the honest exception: a generated CDI spec is direct evidence
+// that the runtime integration is configured, because kubelet/containerd consume
+// the spec at container creation. NVIDIA's toolkit lives inside the GPU
+// operator's container and writes /var/run/cdi/...; on such nodes the toolkit
+// binaries are not on the host, but the node is nevertheless ready.
 type BinaryChecker struct {
 	Name     string
 	Binaries []string
+	// ReadyPaths are non-executable artifacts whose presence proves the
+	// integration is configured (for example a CDI spec).
+	ReadyPaths []string
 }
 
 // Required implements vendors.RuntimeProvider.
@@ -52,15 +60,31 @@ func (b BinaryChecker) Required() bool { return true }
 // Detect implements vendors.RuntimeProvider.
 func (b BinaryChecker) Detect(_ context.Context, _ vendors.RuntimeInput) (vendors.RuntimeInfo, error) {
 	info := vendors.RuntimeInfo{Name: b.Name, Required: true}
+	// A generated CDI spec is stronger evidence than a binary: it is the
+	// artifact kubelet/containerd actually consume, and on GPU-Operator nodes
+	// the toolkit binaries live in a container rather than on the host.
+	for _, p := range b.ReadyPaths {
+		if _, err := os.Stat(p); err == nil {
+			info.Ready = true
+			info.Version = "configured"
+			info.Message = "runtime integration artifact present: " + p
+			return info, nil
+		}
+	}
 	for _, p := range b.Binaries {
 		if _, err := os.Stat(p); err == nil {
 			info.Ready = true
 			info.Version = "present"
+			info.Message = "toolkit binary present but no CDI spec was found; ensure the container runtime handler is configured"
 			return info, nil
 		}
 	}
 	info.Ready = false
-	info.Message = "none of " + join(b.Binaries) + " exists; the workload image will not see the driver libraries"
+	info.Message = "none of " + join(b.Binaries) + " exists"
+	if len(b.ReadyPaths) > 0 {
+		info.Message += " and no runtime artifact (" + join(b.ReadyPaths) + ") is present"
+	}
+	info.Message += "; the workload image will not see the driver libraries"
 	return info, nil
 }
 

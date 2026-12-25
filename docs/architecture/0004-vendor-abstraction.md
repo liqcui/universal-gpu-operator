@@ -54,6 +54,7 @@ type Device struct {
     DevNodes  []string // 注入容器时需要的 /dev 路径（厂商负责给出完整集合）
     Mounts    []Mount  // 驱动库等非设备节点挂载（NVIDIA 需要，平头哥不需要）
     Envs      map[string]string // 厂商约定的可见设备变量
+    CDI       []string // 厂商合格 CDI 名（如 k8s.device-plugin.nvidia.com/gpu=GPU-...）；设置后设备插件只返回 CDIDevices
     Capabilities Capabilities
     Labels    map[string]string // 厂商专有标签
 }
@@ -62,6 +63,7 @@ type Device struct {
 关键约定：
 
 - **`DevNodes` 必须包含共享控制节点**（如 NVIDIA 的 `/dev/nvidiactl`、平头哥的 `/dev/alixpu`）。适配器给全，设备插件不补。因为"哪些共享节点是必需的"只有厂商知道。
+- **`CDI` 与 `DevNodes`/`Envs` 二选一**：CDI spec 已包含设备节点、驱动库挂载、hook 和环境；同时返回两者会重复注入，并可能与 toolkit 的 `NVIDIA_VISIBLE_DEVICES` 处理冲突。
 - **`Health=Unknown` 不参与分配**。适配器无法确认时必须报 Unknown，不能默认 Healthy。
 - **`UUID` 必须节点内唯一且重启后稳定**。BDF 在 PCI 重枚举时可能变，但仍是比"序号"更好的兜底。
 
@@ -83,7 +85,7 @@ type Capabilities struct {
 
 | 厂商 | NeedsRuntimeHook | CDI | MIG | Slicing | Metrics | Topology | SharedControl |
 |---|---|---|---|---|---|---|---|
-| nvidia | ✅ | ✅ | ✅（A100+） | ⚠️ vGPU（未实现） | ✅ DCGM | ✅ NVLink/NUMA | ✅ `/dev/nvidiactl` |
+| nvidia | ✅ | ✅ `/var/run/cdi`、`/etc/cdi` | ⚠️ 硬件支持，本实现只分配整卡（MIG enabled → Unhealthy） | ❌ vGPU 未实现 | ✅ `nvidia-smi` | ✅ NUMA（互连质量需厂商工具） | ✅ `/dev/nvidiactl` |
 | amd | ❌ | ⚠️（ROCm 可选） | ❌ | ❌ | ✅ | ✅ XGMI/NUMA | ❌ |
 | theader | ❌ | ❌ | ⚠️（仅 810E/610E 支持，本实现不启用） | ❌ | ✅ ppu-smi | ⚠️ 仅 NUMA | ✅ `/dev/alixpu`、`/dev/alixpu_ctl` |
 | metax | ❌ | ❌ | ❌ | ❌（厂商 SDK 支持，本实现不启用） | ✅ mx-smi + sysfs | ✅ NUMA | ✅ `/dev/mxcd` |
@@ -113,10 +115,12 @@ var (
 
 ### nvidia
 
-- 匹配：PCI vendor `10de`，class `0300/0302`。
-- 枚举：`/proc/driver/nvidia/gpus/<bdf>/information` 取 `Model` 与 `GPU UUID`；设备节点按 minor 顺序映射 `/dev/nvidiaN`；必须包含 `/dev/nvidiactl`、`/dev/nvidia-uvm`、`/dev/nvidia-uvm-tools`。
-- 驱动：校验 `nvidia` 模块与 `nvidia-smi` 版本；`Install` 返回 `ErrUnsupported`（本构建不装驱动）。
-- 运行时：`nvidia-container-runtime` 必须在 containerd 的 runtime handler 列表里；`Ensure` 在 managed 模式下幂等追加，**不设默认 runtime**。
+- 匹配：PCI vendor `10de`，class `0300/0302/0380`。
+- 枚举：`/proc/driver/nvidia/gpus/<bdf>/information` 取 `Model`、`GPU UUID` 与 **`Device Minor`**；设备节点用 `/dev/nvidia<minor>`（**不能用枚举序号猜**），必须包含 `/dev/nvidiactl`、`/dev/nvidia-uvm`、`/dev/nvidia-uvm-tools`，存在时加入 `/dev/nvidia-modeset`。
+- 驱动：校验 `nvidia` + `nvidia_uvm` 模块与 `/sys/module/nvidia/version`；`Install` 返回 `ErrUnsupported`（本构建不装驱动）。
+- 遥测/标签：宿主机 `nvidia-smi --query-gpu`（官方 GPU Operator 的 driver root `/run/nvidia/driver`，通过 `LD_LIBRARY_PATH` 使用其中的 `libnvidia-ml`），输出 `accelerator_*` + DCGM 别名；节点标签对齐官方 GFD 的 `nvidia.com/gpu.*` / `cuda.*` / `mig.*`。
+- 运行时：CDI spec 优先；只有 toolkit 二进制时仍 ready，但在 message 里提示未验证 containerd runtime handler；两者都缺失才 NotReady。`Ensure` 只检测，**从不修改 containerd 配置**。
+- 分配：CDI spec 存在时返回合格名 `kind=GPU-UUID`；否则回退设备节点 + `NVIDIA_VISIBLE_DEVICES=<GPU UUID>`。MIG 已启用时本构建把设备标为 Unhealthy（只分配整卡）。
 
 ### amd
 

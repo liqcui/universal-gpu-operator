@@ -76,6 +76,44 @@ func TestRenderIsStableForEmptySnapshot(t *testing.T) {
 	}
 }
 
+// The DCGM alias family carries per-sample pod attribution, which is what makes
+// a node-level dashboard usable. The canonical accelerator_* series deliberately
+// stays pod-agnostic (allocation is a separate family).
+func TestRenderDCGMAliasesCarryPodAttribution(t *testing.T) {
+	e := New()
+	e.Set(Snapshot{
+		NodeName: "node-a",
+		Devices: []vendors.Device{{
+			Vendor: vendors.NVIDIA, UUID: "GPU-x", Index: 0, Model: "NVIDIA GeForce RTX 5070 Ti",
+			MemoryMiB: 16303, Health: vendors.HealthHealthy,
+		}},
+		Metrics: []vendors.Metric{{
+			Name: "accelerator_utilization_percent", Value: 12,
+			Labels: map[string]string{"vendor": "nvidia", "device": "0", "uuid": "GPU-x", "model": "NVIDIA GeForce RTX 5070 Ti"},
+		}},
+		Allocations: map[string]PodRef{
+			"nvidia:GPU-x": {Namespace: "default", Pod: "trainer", Container: "app"},
+		},
+	})
+	body := render(e.snap)
+
+	var line string
+	for _, l := range strings.Split(body, "\n") {
+		if strings.HasPrefix(l, "DCGM_FI_DEV_GPU_UTIL{") {
+			line = l
+			break
+		}
+	}
+	if line == "" {
+		t.Fatalf("no DCGM_FI_DEV_GPU_UTIL alias:\n%s", body)
+	}
+	for _, want := range []string{`gpu="0"`, `UUID="GPU-x"`, `pod="trainer"`, `namespace="default"`, `container="app"`, `hostname="node-a"`} {
+		if !strings.Contains(line, want) {
+			t.Errorf("alias line missing %s: %s", want, line)
+		}
+	}
+}
+
 func TestRenderDCGMCompatibilityFamilies(t *testing.T) {
 	const mib = 1024 * 1024
 	e := New()

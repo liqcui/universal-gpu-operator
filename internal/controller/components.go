@@ -361,6 +361,10 @@ func (r *PolicyReconciler) renderAgent(ctx context.Context, p *v1alpha1.Accelera
 		"--metrics-addr=:9403",
 		"--unified-resource=" + res.unified,
 		"--resource-mode=" + res.resourceMode,
+		// NVIDIA allocation follows the toolkit's CDI spec when one exists. The
+		// spec is what works with containerd's default runc runtime; without it
+		// the agent can only advertise raw device nodes.
+		"--cdi-root=/var/run/cdi:/etc/cdi",
 		// Per-card telemetry comes from the vendor's own SMI where sysfs has no
 		// equivalent (PPU memory/utilisation). The binary is the HOST's, executed
 		// through the hostPath below; nothing is baked into the image. Vendors
@@ -403,6 +407,15 @@ func (r *PolicyReconciler) renderAgent(ctx context.Context, p *v1alpha1.Accelera
 			// MetaX's mx-smi lives at /opt/mxdriver/bin/mx-smi on the host. Same
 			// rule: host binary, never baked into the image.
 			{Path: "/opt/mxdriver", ReadOnly: true, Create: true},
+			// NVIDIA: the official GPU Operator keeps the driver and toolkit in
+			// containers. nvidia-smi and libnvidia-ml therefore live under the
+			// driver root, and the toolkit's CDI specs under /var/run/cdi.
+			// Without these mounts the adapter falls back to procfs-only identity
+			// (no memory, no telemetry) and allocation cannot inject libraries.
+			{Path: "/run/nvidia/driver", ReadOnly: true, Create: true},
+			{Path: "/usr/local/nvidia", ReadOnly: true, Create: true},
+			{Path: "/var/run/cdi", ReadOnly: true, Create: true},
+			{Path: "/etc/cdi", ReadOnly: true, Create: true},
 			// libdrm's amdgpu.ids maps AMD PCI IDs to marketing names (same
 			// table the official node-labeller uses).
 			{Path: "/usr/share/libdrm", ReadOnly: true, Create: true},
@@ -466,6 +479,16 @@ func (r *PolicyReconciler) renderLabeler(ctx context.Context, p *v1alpha1.Accele
 			{Path: "/opt/PPU_SDK", ReadOnly: true, Create: true},
 			// MetaX mx-smi / per-card sysfs for the metax product/memory labels.
 			{Path: "/opt/mxdriver", ReadOnly: true, Create: true},
+			// NVIDIA nvidia-smi and driver libraries, for the GFD-compatible
+			// product/memory/family/compute labels. The labeler enumerates every
+			// vendor, so this is harmless on non-NVIDIA nodes.
+			{Path: "/run/nvidia/driver", ReadOnly: true, Create: true},
+			{Path: "/usr/local/nvidia", ReadOnly: true, Create: true},
+			// The labeler runs the same runtime check as the agent. On a cluster
+			// whose toolkit exists only as a CDI spec, the labeler must still see
+			// it or it reports the vendor not-ready and drops its labels.
+			{Path: "/var/run/cdi", ReadOnly: true, Create: true},
+			{Path: "/etc/cdi", ReadOnly: true, Create: true},
 			// Product names for the model/product labels (AMD amdgpu.ids).
 			{Path: "/usr/share/libdrm", ReadOnly: true, Create: true},
 		},

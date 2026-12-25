@@ -179,13 +179,19 @@ func (e *Endpoint) Allocate(ctx context.Context, req *pluginapi.AllocateRequest)
 		indices := make([]string, 0, len(creq.DevicesIDs))
 		uuids := make([]string, 0, len(creq.DevicesIDs))
 		vendors := make([]string, 0, len(creq.DevicesIDs))
-		envs := map[string]string{}
+		// Env values are collected per key and then joined. A Pod asking for two
+		// NVIDIA cards must see NVIDIA_VISIBLE_DEVICES=GPU-a,GPU-b; assigning
+		// map[key]=value per device would silently keep only the last UUID.
+		// Identical values (MACA_PATH, ...) collapse to one entry.
+		envValues := map[string][]string{}
+		envSeen := map[string]map[string]bool{}
 		// Two cards on one node share /dev/alixpu, /dev/nvidiactl, /dev/kfd, ...
 		// Emitting the same DeviceSpec twice makes kubelet process a duplicate
 		// device entry per card; deduplicating keeps the response minimal and
 		// makes it byte-stable across allocations of different card counts.
 		seenDev := map[string]bool{}
 		seenMount := map[string]bool{}
+		seenCDI := map[string]bool{}
 
 		for _, id := range creq.DevicesIDs {
 			e.mu.RLock()
@@ -193,6 +199,25 @@ func (e *Endpoint) Allocate(ctx context.Context, req *pluginapi.AllocateRequest)
 			e.mu.RUnlock()
 			if !ok {
 				return nil, fmt.Errorf("device %q is not advertised by %s", id, e.resourceName)
+			}
+
+			indices = append(indices, fmt.Sprintf("%d", d.Index))
+			uuids = append(uuids, d.UUID)
+			vendors = append(vendors, string(d.Vendor))
+
+			// A CDI-qualified device already describes its device nodes, mounts,
+			// hooks and environment. Returning raw edits as well duplicates the
+			// device entries and can overwrite the toolkit's
+			// NVIDIA_VISIBLE_DEVICES handling, so CDI wins when present.
+			if len(d.CDI) > 0 {
+				for _, name := range d.CDI {
+					if name == "" || seenCDI[name] {
+						continue
+					}
+					seenCDI[name] = true
+					cresp.CDIDevices = append(cresp.CDIDevices, &pluginapi.CDIDevice{Name: name})
+				}
+				continue
 			}
 
 			for _, p := range d.DevNodes {
@@ -219,14 +244,24 @@ func (e *Endpoint) Allocate(ctx context.Context, req *pluginapi.AllocateRequest)
 				})
 			}
 			for k, v := range d.Envs {
-				envs[k] = v
+				if v == "" {
+					continue
+				}
+				if envSeen[k] == nil {
+					envSeen[k] = map[string]bool{}
+				}
+				if envSeen[k][v] {
+					continue
+				}
+				envSeen[k][v] = true
+				envValues[k] = append(envValues[k], v)
 			}
-
-			indices = append(indices, fmt.Sprintf("%d", d.Index))
-			uuids = append(uuids, d.UUID)
-			vendors = append(vendors, string(d.Vendor))
 		}
 
+		envs := make(map[string]string, len(envValues)+len(e.allocateEnv))
+		for k, vals := range envValues {
+			envs[k] = strings.Join(vals, ",")
+		}
 		for _, tmpl := range e.allocateEnv {
 			kv := strings.SplitN(tmpl, "=", 2)
 			if len(kv) != 2 {

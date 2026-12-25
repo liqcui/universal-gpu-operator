@@ -45,6 +45,8 @@ func main() {
 	flag.StringVar(&cfg.ProcRoot, "proc-root", cfg.ProcRoot, "host /proc")
 	flag.StringVar(&cfg.SDKPath, "sdk-path", "", "vendor SDK root (e.g. /usr/local/PPU_SDK) enabling ppu-smi metrics; empty disables")
 	flag.StringVar(&cfg.MetricsAddr, "metrics-addr", cfg.MetricsAddr, "listen address for /metrics; empty disables")
+	flag.StringVar(&cfg.CDIRoot, "cdi-root", cfg.CDIRoot,
+		"CDI spec directories, colon-separated (e.g. /var/run/cdi:/etc/cdi); empty disables CDI-based allocation")
 	flag.StringVar(&cfg.PodResourcesSocket, "pod-resources-socket", cfg.PodResourcesSocket,
 		"kubelet PodResources API socket for pod/allocation metrics; empty disables")
 	flag.DurationVar(&cfg.Period, "period", cfg.Period, "discovery interval")

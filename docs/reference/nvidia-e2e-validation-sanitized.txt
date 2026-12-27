@@ -1,0 +1,147 @@
+# NVIDIA 实机端到端验证样本（2026-12-27，脱敏）
+
+> 节点：`nvidia-node-01`（真实主机名/地址已移除）
+> 硬件：NVIDIA GeForce RTX 5070 Ti（16303 MiB，PCI `0000:01:00.0`，class `0300`）
+> 软件：driver 595.91.07 / CUDA 13.2，Kubernetes v1.35.8，containerd 2.3.5，Ubuntu 24.04
+> 官方 GPU Operator：chart v26.7.2（验证期间仅暂停其 `devicePlugin` 与 `gfd`，保留
+> driver、toolkit/CDI、DCGM exporter 与 NFD；验证后已全部恢复）
+> 被测版本：main 分支 + 本轮修复，验证镜像标签 `v0.4-e2e2`
+> 脱敏：GPU UUID 统一记为 `GPU-REF-00`；主机名记为 `nvidia-node-01`；不记录 IP。
+
+## 1. 生效方确认（universal-gpu-operator 生效，非官方 device plugin/GFD）
+
+```
+$ kubectl get clusterpolicy cluster-policy -o jsonpath='official devicePlugin={.spec.devicePlugin.enabled} gfd={.spec.gfd.enabled}'
+official devicePlugin=false gfd=false
+
+$ kubectl -n gpu-operator get ds -o name | grep -E 'nvidia-device-plugin|gpu-feature-discovery'
+(无输出)
+
+$ kubectl -n gpu-operator get pods -o name | grep -E 'nvidia-device-plugin|gpu-feature-discovery'
+(无输出)
+
+$ kubectl -n accelerator-system get pods -o wide
+accelerator-agent-...          1/1  Running  ... nvidia-node-01
+accelerator-node-labeler-...   1/1  Running  ... nvidia-node-01
+universal-gpu-operator-...     1/1  Running  ... nvidia-node-01
+
+$ kubectl -n accelerator-system logs <agent> | grep -E 'registered|advertises'
+endpoint nvidia.com/gpu now advertises 1 device(s)
+registered nvidia.com/gpu with kubelet (endpoint nvidia-com-gpu-device-plugin.sock)
+```
+
+官方驱动/toolkit/CDI 与 NFD 保持运行；官方 device plugin 与 GFD 的 DaemonSet 在验证期间
+不存在（ClusterPolicy 中 `devicePlugin.enabled=false`、`gfd.enabled=false`）。
+
+## 2. 节点标签与容量
+
+生效标签（由 universal-gpu-operator 的 labeler 写入）：
+
+```
+accelerator.com/count=1
+accelerator.com/device=true
+accelerator.com/driver-version=595.91.07
+accelerator.com/installed=true
+accelerator.com/memory=16GB
+accelerator.com/mixed=false
+accelerator.com/model=NVIDIA_GeForce_RTX_5070_Ti
+accelerator.com/partition=none
+accelerator.com/product=NVIDIA_GeForce_RTX_5070_Ti
+accelerator.com/ready=true
+accelerator.com/vendor=nvidia
+```
+
+官方 GFD 兼容标签（同一轮由我们的 labeler 写入；官方 GFD 已暂停）：
+
+```
+nvidia.com/gpu.present=true
+nvidia.com/gpu.count=1
+nvidia.com/gpu.product=NVIDIA-GeForce-RTX-5070-Ti
+nvidia.com/gpu.memory=16303
+nvidia.com/gpu.family=blackwell
+nvidia.com/gpu.compute.major=12
+nvidia.com/gpu.compute.minor=0
+nvidia.com/gpu.mode=graphics
+nvidia.com/gpu.replicas=1
+nvidia.com/gpu.sharing-strategy=none
+nvidia.com/mig.capable=false
+nvidia.com/vgpu.present=false
+nvidia.com/cuda.driver-version.full=595.91.07
+nvidia.com/cuda.runtime-version.full=13.2
+nvidia.com/gpu.machine=Standard-PC-Q35-ICH9-2009
+```
+
+不代写 `nvidia.com/mig.strategy`（MIG manager 配置值，非硬件事实）。
+
+```
+capacity["nvidia.com/gpu"]=1  allocatable["nvidia.com/gpu"]=1
+Node condition AcceleratorReady=True
+AcceleratorNodeProfile.status.devices=1
+```
+
+## 3. e2e 断言结果（PASS=30 FAIL=0）
+
+```
+== verifying the accelerator node and running a pod ==
+PASS NFD labels the node from our NodeFeatureRule
+PASS the labeler DaemonSet is ready on every node
+PASS policy converges
+PASS the agent advertises capacity
+PASS the node advertises a capacity number
+PASS capacity equals the expected card count
+PASS the count label equals the advertised capacity
+PASS the profile reports every advertised card
+PASS the model label is populated from the real driver
+PASS the driver version label is populated
+PASS the GFD-compatible product label matches the unified model
+PASS the model label equals GPU_MODEL
+PASS the driver label equals GPU_DRIVER
+PASS the memory label is derived from real VRAM (needs nvidia-smi)
+PASS node condition AcceleratorReady=True
+PASS metrics report 1 devices
+PASS the CUDA pod completes on the real GPU
+  nvidia-smi in the pod: NVIDIA GeForce RTX 5070 Ti, 16303 MiB, 595.91.07, 12.0
+PASS nvidia-smi works inside a container with a real device
+PASS the container sees the card the labels describe
+PASS the validator Job succeeds
+PASS an independent pod received a device node (validator)
+
+== summary ==
+PASS=30 FAIL=0
+```
+
+`accelerator-validator-*` Job：`Complete 1/1`，独立 Pod 拿到 `/dev/nvidia0`。
+`e2e-real-smoke` Pod：运行 `nvidia-smi --query-gpu=name,memory.total,driver_version,compute_cap`
+输出上面的真实型号/显存/驱动/算力。
+
+## 4. 分配与 PodResources 指标
+
+分配一个 `nvidia.com/gpu: 1` 的 Pod，容器内可见 CDI 注入的设备节点：
+
+```
+crw-rw-rw- 1 root root 195,   0 /dev/nvidia0
+crw-rw-rw- 1 root root 195, 255 /dev/nvidiactl
+```
+
+Agent `/metrics`（等待一个 15s 周期后）：
+
+```
+accelerator_devices_total 1
+accelerator_allocated_devices 1
+accelerator_free_devices 0
+accelerator_device_allocated{container="probe",device="0",model="NVIDIA GeForce RTX 5070 Ti",namespace="accelerator-system",pod="e2e-alloc-probe",uuid="GPU-REF-00",vendor="nvidia"} 1
+allocated_num_devices{hostname="nvidia-node-01"} 1
+DCGM_FI_DEV_GPU_UTIL{DCGM_FI_DRIVER_VERSION="595.91.07",UUID="GPU-REF-00",container="probe",device="0",gpu="0",hostname="nvidia-node-01",model="NVIDIA GeForce RTX 5070 Ti",modelName="NVIDIA GeForce RTX 5070 Ti",namespace="accelerator-system",pci_bus_id="00000000:01:00.0",pod="e2e-alloc-probe",uuid="GPU-REF-00",vendor="nvidia"} 0
+DCGM_FI_DEV_FB_TOTAL{...pci_bus_id="00000000:01:00.0"...} 16303
+```
+
+（`...` 处为与上行相同的公共维度；指标族共 10 类，N/A 字段按未测量省略。）
+
+## 5. 恢复官方 Operator 后
+
+- 删除我们的 policy / namespace / CRDs / NodeFeatureRule 与 `accelerator.com/*` 标签、注解。
+- 官方 ClusterPolicy 恢复 `devicePlugin.enabled=true`、`gfd.enabled=true`。
+- 官方 `nvidia-device-plugin-daemonset`、`gpu-feature-discovery` 回到 1/1；节点
+  `nvidia.com/gpu=1/1`；官方 GFD 标签（含 `nvidia.com/mig.strategy=single`）恢复。
+- `cs-prj-nvidia/vla-nvidia` DevEnvironment 恢复 `spec.running=true`，Pod `1/1 Running`。
+- `accelerator-system`、accelerator CRDs、`accelerator.com/*` 标签与 NodeFeatureRule 均已清理。

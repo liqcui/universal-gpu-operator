@@ -146,7 +146,9 @@ func (r *PolicyReconciler) components() []comp {
 			name:   "labeler",
 			render: r.renderLabeler,
 			status: func(ctx context.Context, p *v1alpha1.AcceleratorClusterPolicy, res resolved) (v1alpha1.ComponentStatus, error) {
-				return ObserveDaemonSet(ctx, r.Client, "accelerator-node-labeler", res.namespace)
+				// The labeler runs on every node. A NotReady node is a node failure,
+				// not a labeler failure; it must not keep the policy from converging.
+				return ObserveEveryNodeDaemonSet(ctx, r.Client, "accelerator-node-labeler", res.namespace)
 			},
 		},
 		{

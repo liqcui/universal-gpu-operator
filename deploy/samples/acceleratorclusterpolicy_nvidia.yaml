@@ -1,0 +1,58 @@
+# NVIDIA GPU on one node.
+#
+# Shape used for the 2026-12-27 real-cluster validation (one RTX 5070 Ti,
+# driver 595.91.07, CDI allocation). Cards are advertised under the ecosystem
+# resource name nvidia.com/gpu, so existing CUDA workloads keep the resource
+# name they always used.
+#
+# Two NVIDIA-specific notes:
+#   1. NVML/nvidia-smi opens /dev/nvidia* directly. The agent and labeler mount
+#      /dev, but a non-privileged device cgroup rejects the open (NVML reports
+#      "Failed to initialize NVML"), leaving memory labels and metrics empty.
+#      Allocation alone does not need privileged; telemetry and labels do, which
+#      is why devicePlugin and labeler set privileged=true (same trade-off as
+#      the MetaX/PPU samples).
+#   2. When the official NVIDIA GPU Operator is installed, its device plugin
+#      registers nvidia.com/gpu and its GFD writes nvidia.com/gpu.* labels. Two
+#      writers for one resource/label family conflict: set
+#      spec.devicePlugin.enabled=false and spec.gfd.enabled=false on the
+#      ClusterPolicy (or remove the official operator) and keep the driver and
+#      toolkit/CDI components running. This operator does not generate CDI
+#      specs itself; it consumes the spec under /var/run/cdi or /etc/cdi.
+apiVersion: accelerator.ugo.ai/v1alpha1
+kind: AcceleratorClusterPolicy
+metadata:
+  name: cluster
+spec:
+  unifiedResource: accelerator.com/gpu
+
+  compatibility:
+    mode: native
+
+  driver:
+    mode: validate
+
+  scheduling:
+    enabled: false
+
+  components:
+    validator:
+      state: ignored
+    devicePlugin:
+      privileged: true
+    labeler:
+      privileged: true
+
+  vendors:
+    nvidia:
+      enabled: true
+    amd:
+      enabled: false
+    ascend:
+      enabled: false
+    theader:
+      enabled: false
+    metax:
+      enabled: false
+    intel:
+      enabled: false

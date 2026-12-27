@@ -94,7 +94,7 @@ func (r *PolicyReconciler) findNFDWorkerConfig(ctx context.Context, p *v1alpha1.
 
 	candidates := make([]appsv1.DaemonSet, 0, 1)
 	for _, ds := range list.Items {
-		if ds.Name != nfdWorkerDaemonSet {
+		if !isNFDWorkerDaemonSet(ds.Name) {
 			continue
 		}
 		if p != nil && p.Spec.NodeFeature.NFDNamespace != "" && ds.Namespace != want {
@@ -109,11 +109,10 @@ func (r *PolicyReconciler) findNFDWorkerConfig(ctx context.Context, p *v1alpha1.
 	}
 	sort.Slice(candidates, func(i, j int) bool {
 		// Prefer the namespace the policy named, then a stable order.
-		if candidates[i].Namespace == want {
-			return true
-		}
-		if candidates[j].Namespace == want {
-			return false
+		iWant := candidates[i].Namespace == want
+		jWant := candidates[j].Namespace == want
+		if iWant != jWant {
+			return iWant
 		}
 		return candidates[i].Namespace < candidates[j].Namespace
 	})
@@ -171,6 +170,15 @@ func inNamespace(p *v1alpha1.AcceleratorClusterPolicy) string {
 		return " (default namespace " + defaultNFDNamespace + ")"
 	}
 	return " in namespace " + p.Spec.NodeFeature.NFDNamespace
+}
+
+// isNFDWorkerDaemonSet matches the upstream "nfd-worker" and the GPU Operator's
+// "gpu-operator-node-feature-discovery-worker". The worker name is not unique
+// across distributions, so matching the suffix avoids hard-coding one chart.
+func isNFDWorkerDaemonSet(name string) bool {
+	return name == nfdWorkerDaemonSet ||
+		strings.HasSuffix(name, "-nfd-worker") ||
+		strings.HasSuffix(name, "-node-feature-discovery-worker")
 }
 
 // mergeNFDWorkerConfig ensures sources.pci.deviceClassWhitelist contains "03".

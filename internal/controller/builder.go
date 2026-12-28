@@ -350,6 +350,79 @@ func ObserveDaemonSet(ctx context.Context, c client.Client, name, namespace stri
 	return st, nil
 }
 
+// ObserveEveryNodeDaemonSet reports a DaemonSet expected on every node (the
+// labeler). A NotReady node cannot run any pod; counting its missing pod against
+// the component makes one dead CPU node hold the whole policy in NotReady, which
+// in turn blocks the accelerator validator and looks like an operator failure.
+// Desired/Ready are therefore compared on Ready nodes only, and the ignored
+// nodes are named in the message. Every Ready node must still have a ready pod.
+func ObserveEveryNodeDaemonSet(ctx context.Context, c client.Client, name, namespace string) (v1alpha1.ComponentStatus, error) {
+	ds := &appsv1.DaemonSet{}
+	if err := c.Get(ctx, client.ObjectKey{Name: name, Namespace: namespace}, ds); err != nil {
+		if apierrors.IsNotFound(err) {
+			return status(name, v1alpha1.StateNotReady, "NotFound", "DaemonSet does not exist"), nil
+		}
+		return v1alpha1.ComponentStatus{}, err
+	}
+
+	st := status(name, v1alpha1.StateNotReady, "AwaitingRollout", "")
+	st.Ready = ds.Status.NumberReady
+	st.Desired = ds.Status.DesiredNumberScheduled
+	if ds.Status.ObservedGeneration < ds.Generation {
+		return st, nil
+	}
+	if ds.Status.DesiredNumberScheduled == 0 {
+		st.Reason = "NoMatchingNode"
+		st.Message = "nodeSelector matches no node; check the label chain"
+		return st, nil
+	}
+
+	nodes := &corev1.NodeList{}
+	if err := c.List(ctx, nodes); err != nil {
+		return st, nil
+	}
+	notReady := make([]string, 0, 1)
+	for _, n := range nodes.Items {
+		ready := false
+		for _, cond := range n.Status.Conditions {
+			if cond.Type == corev1.NodeReady && cond.Status == corev1.ConditionTrue {
+				ready = true
+				break
+			}
+		}
+		if !ready {
+			notReady = append(notReady, n.Name)
+		}
+	}
+	desired := ds.Status.DesiredNumberScheduled - int32(len(notReady))
+	if desired < 0 {
+		desired = 0
+	}
+	st.Desired = desired
+	if st.Ready > desired {
+		st.Ready = desired
+	}
+	sort.Strings(notReady)
+	ignored := ""
+	if len(notReady) > 0 {
+		ignored = fmt.Sprintf(" (%d NotReady node(s) ignored: %s)", len(notReady), joinLimited(notReady))
+	}
+	if desired == 0 {
+		st.Reason = "NoReadyNode"
+		st.Message = "no Ready node to run the labeler" + ignored
+		return st, nil
+	}
+	if ds.Status.NumberReady >= desired {
+		st.State = v1alpha1.StateReady
+		st.Reason = "None"
+		st.Message = ignored
+		return st, nil
+	}
+	st.Reason = "PodsNotReady"
+	st.Message = fmt.Sprintf("%d/%d ready%s", ds.Status.NumberReady, desired, ignored)
+	return st, nil
+}
+
 // ObserveJob reports success only after the Job completes.
 func ObserveJob(ctx context.Context, c client.Client, name, namespace string) (v1alpha1.ComponentStatus, error) {
 	job := &batchv1.Job{}

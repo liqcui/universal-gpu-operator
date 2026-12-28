@@ -207,6 +207,7 @@ discover 发现 7 张（原 8 张）
 | 设置 | 控制器下发 | 效果 |
 |---|---|---|
 | `components.labeler.state=disabled/ignored` | `--write-labels=true` | agent 接管标签写入。v0.4 之后 agent 只写 Profile 与节点条件，标签由 labeler 独占；禁用 labeler 而不交接，标签会静默冻结（`accelerator.com/model` 这类选择器随即指向过期硬件） |
+| labeler 组件状态 | 只按 Ready 节点比较 | labeler 期望在所有节点运行，但 NotReady 节点无法运行任何 Pod。`ObserveEveryNodeDaemonSet` 把它从 Desired/Ready 比较中剔除并在 message 列出，否则一个死节点会让整个 policy 永远 NotReady、validator 永不渲染；Ready 节点上缺 Pod 仍判 NotReady |
 | `components.runtime.state=disabled/ignored` | `--skip-runtime-gate=true` | 即使厂商的容器运行时集成缺失，也继续枚举并上报容量。运行时问题仍在 Profile 的 vendor `reason` 里以 `RuntimeWaived:` 开头保留 |
 
 这两个 flag 存在的理由和 `--driver-min-version` 一样：**策略里的开关必须与 agent 的实际行为一致**，否则就是又一个"声明了但不生效"的字段（见评审报告）。

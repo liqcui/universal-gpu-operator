@@ -109,6 +109,24 @@ func TestMergeWithNothingIsEmpty(t *testing.T) {
 
 // The node condition reason must be a short token, and a node whose hardware exists
 // but is unusable must not be reported as "driver not ready".
+// The labeler must be able to tell "a detected vendor failed" from "there is no
+// accelerator": the first preserves its previous vendor labels, the second
+// retracts them.
+func TestAnyVendorFailed(t *testing.T) {
+	if anyVendorFailed(nil) {
+		t.Error("an empty state list is a CPU node, not a vendor failure")
+	}
+	if anyVendorFailed([]VendorState{{ID: vendors.NVIDIA, Ready: true}}) {
+		t.Error("all vendors ready must not be a failure")
+	}
+	if !anyVendorFailed([]VendorState{
+		{ID: vendors.NVIDIA, Ready: true},
+		{ID: vendors.AMD, Ready: false},
+	}) {
+		t.Error("one failed detected vendor makes the cycle incomplete")
+	}
+}
+
 func TestFirstReasonToken(t *testing.T) {
 	got := firstReasonToken("DriverNotReady: missing kernel modules: alixpu")
 	if got != "DriverNotReady" {

@@ -32,12 +32,15 @@ CDI 分配描述**与官方 GPU Operator/GFD/DCGM 的数值一致。
 | 发现 | `/proc/driver/nvidia/gpus/0000:01:00.0/information` → `GPU UUID=GPU-REF-00`、`Device Minor=0`；设备节点 `/dev/nvidia0`、`/dev/nvidiactl`、`/dev/nvidia-uvm`、`/dev/nvidia-uvm-tools` |
 | 显存 / 型号 | `memory.total=16303 MiB`，`NVIDIA GeForce RTX 5070 Ti` |
 | 统一标签 | `accelerator.com/{vendor=nvidia,installed=true,ready=true,count=1,model=NVIDIA_GeForce_RTX_5070_Ti,product=NVIDIA_GeForce_RTX_5070_Ti,memory=16GB,mixed=false,partition=none,driver-version=595.91.07}` |
-| 官方兼容标签 | `nvidia.com/gpu.{present=true,count=1,product=NVIDIA-GeForce-RTX-5070-Ti,memory=16303,family=blackwell,compute.major=12,compute.minor=0,mode=graphics,replicas=1,sharing-strategy=none}`、`nvidia.com/mig.{capable=false,strategy=single}`、`nvidia.com/vgpu.present=false`、`nvidia.com/cuda.driver-version.{full,major,minor,revision}`、`nvidia.com/cuda.driver.{major,minor,rev}`、`nvidia.com/cuda.runtime-version.{full,major,minor}`、`nvidia.com/cuda.runtime.{major,minor}`、`nvidia.com/gpu.machine=Standard-PC-Q35-ICH9-2009`；与官方 GFD 在节点上的数值逐项一致 |
+| 官方兼容标签 | `nvidia.com/gpu.{present=true,count=1,product=NVIDIA-GeForce-RTX-5070-Ti,memory=16303,family=blackwell,compute.major=12,compute.minor=0,mode=graphics,replicas=1,sharing-strategy=none}`、`nvidia.com/mig.capable=false`、`nvidia.com/vgpu.present=false`、`nvidia.com/cuda.driver-version.{full,major,minor,revision}`、`nvidia.com/cuda.driver.{major,minor,rev}`、`nvidia.com/cuda.runtime-version.{full,major,minor}`、`nvidia.com/cuda.runtime.{major,minor}`、`nvidia.com/gpu.machine=Standard-PC-Q35-ICH9-2009`；除官方组件自身状态键（`gpu.deploy.*`/`gfd.timestamp`/`gpu-driver-upgrade-state`）与 `mig.strategy`（MIG manager 配置值，本 Operator 不代写）外，与官方 GFD 在节点上的数值一致 |
 | 指标 | `accelerator_memory_{total,used}_bytes`、`accelerator_utilization_percent`、`accelerator_temperature_celsius`、`accelerator_memory_copy_utilization_percent`、`accelerator_pcie_link_{width,gen}`、`accelerator_gpu_clock_mhz`、`accelerator_memory_clock_mhz`、`accelerator_power_watts`，共 10 类；每条样本带 `pci_bus_id`（8 位 domain）与 `DCGM_FI_DRIVER_VERSION` 标签，DCGM 别名据此对齐；设备被分配时别名带 `pod`/`namespace`/`container`；`temperature.memory`/ECC/retired/XID 在本卡返回 `N/A`，按“未测量”省略而不是写 0 |
 | CDI | `/var/run/cdi/k8s.device-plugin.nvidia.com-gpu.json` → 合格名 `k8s.device-plugin.nvidia.com/gpu=GPU-REF-00` |
 | 分配描述 | CDI 存在时只返回 `CDIDevices`；否则回退 `DevNodes` + `NVIDIA_VISIBLE_DEVICES=GPU-REF-00`（UUID，不再是索引） |
 | Runtime | CDI spec 优先（`version=configured`）；仅有 toolkit 二进制时 `Ready=true`，但 message 明确提示未验证 containerd runtime handler |
 | MIG | 本卡 `mig.mode.current=[N/A]`，`mig.capable=false`；capable 与 active 分开建模 |
+
+> 注：main 分支后续提交 `69889e9` 已移除对 `nvidia.com/mig.strategy` 的写入（它是
+> MIG manager 的配置值，不是硬件事实）；上表已按当前 main 的标签集合更新。
 
 ## 2. 官方参照物（部署中的真实行为）
 

@@ -145,6 +145,39 @@ func nfdWorkerDS(ns, cmName, key string) *appsv1.DaemonSet {
 	}
 }
 
+func nfdWorkerDSNamed(ns, name, cmName, key string) *appsv1.DaemonSet {
+	ds := nfdWorkerDS(ns, cmName, key)
+	ds.Name = name
+	return ds
+}
+
+// The GPU Operator's NFD worker is named
+// gpu-operator-node-feature-discovery-worker and its ConfigMap has the
+// gpu-operator- prefix. The operator must find it from the worker's own volume
+// mount instead of assuming upstream names.
+func TestSyncNFDWorkerConfigFindsGPUOperatorWorker(t *testing.T) {
+	ctx := context.Background()
+	const ns = "gpu-operator"
+	const cmName = "gpu-operator-node-feature-discovery-worker-conf"
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: cmName},
+		Data:       map[string]string{"nfd-worker.conf": "sources:\n  pci:\n    deviceClassWhitelist: [\"0b40\"]\n"},
+	}
+	ds := nfdWorkerDSNamed(ns, "gpu-operator-node-feature-discovery-worker", cmName, "nfd-worker.conf")
+	p := policyWithSync(ns, true)
+	r := nfdTestReconciler(t, cm, ds)
+	if err := r.syncNFDWorkerConfig(ctx, p); err != nil {
+		t.Fatalf("syncNFDWorkerConfig: %v", err)
+	}
+	got := &corev1.ConfigMap{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: ns, Name: cmName}, got); err != nil {
+		t.Fatalf("get merged config: %v", err)
+	}
+	if conf := got.Data["nfd-worker.conf"]; !strings.Contains(conf, `"03"`) {
+		t.Fatalf("class 03 not merged into GPU Operator NFD config:\n%s", conf)
+	}
+}
+
 func policyWithSync(ns string, on bool) *accelv1.AcceleratorClusterPolicy {
 	p := policyWith(nil)
 	p.Spec.NodeFeature = accelv1.NodeFeatureSpec{NFDNamespace: ns, SyncWorkerConfig: on}

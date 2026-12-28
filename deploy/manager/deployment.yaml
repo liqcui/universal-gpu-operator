@@ -95,5 +95,15 @@ spec:
             optional: true
       # The control plane must not be evicted by the very workload it schedules.
       priorityClassName: system-cluster-critical
+      # Tolerate control-plane taints so the manager can run on a master, but do
+      # NOT use `operator: Exists`: that also tolerates
+      # node.kubernetes.io/not-ready and /unreachable, so on a cluster with a
+      # down worker the scheduler happily places manager replicas there, where
+      # they stay Pending forever and block the rollout.
       tolerations:
-        - operator: Exists
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+        - key: node-role.kubernetes.io/master
+          operator: Exists
+          effect: NoSchedule

@@ -118,7 +118,7 @@ var (
 - 匹配：PCI vendor `10de`，class `0300/0302/0380`。
 - 枚举：`/proc/driver/nvidia/gpus/<bdf>/information` 取 `Model`、`GPU UUID` 与 **`Device Minor`**；设备节点用 `/dev/nvidia<minor>`（**不能用枚举序号猜**），必须包含 `/dev/nvidiactl`、`/dev/nvidia-uvm`、`/dev/nvidia-uvm-tools`，存在时加入 `/dev/nvidia-modeset`。
 - 驱动：校验 `nvidia` + `nvidia_uvm` 模块与 `/sys/module/nvidia/version`；`Install` 返回 `ErrUnsupported`（本构建不装驱动）。
-- 遥测/标签：宿主机 `nvidia-smi --query-gpu`（官方 GPU Operator 的 driver root `/run/nvidia/driver`，通过 `LD_LIBRARY_PATH` 使用其中的 `libnvidia-ml`），输出 `accelerator_*` + DCGM 别名；节点标签对齐官方 GFD 的 `nvidia.com/gpu.*` / `cuda.*` / `mig.*`。
+- 遥测/标签：宿主机 `nvidia-smi --query-gpu`（官方 GPU Operator 的 driver root `/run/nvidia/driver`，通过 `LD_LIBRARY_PATH` 使用其中的 `libnvidia-ml`），输出 `accelerator_*` + DCGM 别名；节点标签对齐官方 GFD 的 `nvidia.com/gpu.*` / `cuda.*` / `mig.*`。NVML 直接打开 `/dev/nvidia*`，非特权容器的 device cgroup 会拒绝（`Failed to initialize NVML`），所以 agent/labeler 需要 `privileged: true`；仅 CDI 分配不需要。
 - 运行时：CDI spec 优先；只有 toolkit 二进制时仍 ready，但在 message 里提示未验证 containerd runtime handler；两者都缺失才 NotReady。`Ensure` 只检测，**从不修改 containerd 配置**。
 - 分配：CDI spec 存在时返回合格名 `kind=GPU-UUID`；否则回退设备节点 + `NVIDIA_VISIBLE_DEVICES=<GPU UUID>`。MIG 已启用时本构建把设备标为 Unhealthy（只分配整卡）。
 

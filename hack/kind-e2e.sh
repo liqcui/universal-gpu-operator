@@ -35,6 +35,9 @@ CLUSTER=${CLUSTER:-ugo-e2e}
 NODE_IMAGE=${NODE_IMAGE:-kindest/node:v1.31.4}
 NFD_VERSION=${NFD_VERSION:-v0.17.2}
 NFD_NAMESPACE=${NFD_NAMESPACE:-node-feature-discovery}
+NFD_MASTER_DEPLOY=${NFD_MASTER_DEPLOY:-nfd-master}
+NFD_WORKER_DS=${NFD_WORKER_DS:-nfd-worker}
+NFD_WORKER_CM=${NFD_WORKER_CM:-}
 NFD_REMOTE=${NFD_REMOTE:-https://github.com/kubernetes-sigs/node-feature-discovery/deployment/overlays/default}
 TAG=${TAG:-e2e}
 OPERATOR_IMAGE=${OPERATOR_IMAGE:-ugo/universal-gpu-operator:${TAG}}
@@ -64,12 +67,19 @@ if [ "$TARGET" = "real" ]; then
 else
 	PHASES=${PHASES:-install,nfd,workload,switches,nfdconfig,webhook,extender}
 fi
-GPU_MODEL=${GPU_MODEL:-NVIDIA A100-SXM4-80GB}
+if [ "$TARGET" = "real" ]; then
+	# On a real node there is no fixture model/driver. Only compare when the
+	# caller supplied the expected value (see README: "when given").
+	GPU_MODEL=${GPU_MODEL:-}
+	GPU_DRIVER=${GPU_DRIVER:-}
+else
+	GPU_MODEL=${GPU_MODEL:-NVIDIA A100-SXM4-80GB}
+	GPU_DRIVER=${GPU_DRIVER:-550.54.14}
+fi
 # On TARGET=real an empty GPU_COUNT means "whatever the node advertises"; on kind it
 # has to be a number because the fixtures are generated from it.
 GPU_COUNT_EXPLICIT="${GPU_COUNT:-}"
 GPU_COUNT=${GPU_COUNT:-1}
-GPU_DRIVER=${GPU_DRIVER:-550.54.14}
 GPU_VENDOR_ID=${GPU_VENDOR_ID:-0x10de}
 GPU_DEVICE_ID=${GPU_DEVICE_ID:-0x20b0}
 GPU_CLASS=${GPU_CLASS:-0x030200}
@@ -218,6 +228,18 @@ EOF
 		# A real node is supposed to have a working toolkit; the validator is the
 		# independent check that a pod actually receives a device node.
 		validator="${VALIDATOR_STATE:-enabled}"
+		# NVML/nvidia-smi opens /dev/nvidia* directly. The agent and labeler
+		# bind-mount /dev, but a non-privileged device cgroup rejects the open
+		# ("Failed to initialize NVML"), leaving memory labels and metrics empty.
+		# The same trade-off PPU/MetaX make: allocation alone does not need it,
+		# telemetry and labels do.
+		component_args="$(cat <<EOF
+    devicePlugin:
+      privileged: true
+    labeler:
+      privileged: true
+EOF
+)"
 	fi
 	[ -n "${GPU_DRIVER:-}" ] && min_versions=$(cat <<EOF
     minVersions:
@@ -245,8 +267,21 @@ ${min_versions}
       state: ${validator}
 ${component_args}
   vendors:
+    # This harness exercises the NVIDIA path only. Disable the other adapters so
+    # running on a heterogeneous cluster (e.g. one with a MetaX worker) does not
+    # write their vendor labels alongside their official operators.
     nvidia:
       enabled: true
+    amd:
+      enabled: false
+    ascend:
+      enabled: false
+    theader:
+      enabled: false
+    metax:
+      enabled: false
+    intel:
+      enabled: false
 EOF
 }
 
@@ -276,7 +311,11 @@ set_manager_args() {
 
 # ------------------------------------------------------------------- preflight
 log "preflight"
-tools="docker kubectl git openssl"
+# Docker is only needed to create a kind cluster or to build images. A real
+# cluster run that consumes already-published images (TARGET=real BUILD=0) can
+# execute from a node that has kubectl but no container runtime CLI.
+tools="kubectl git openssl"
+if [ "$TARGET" = "kind" ] || [ "$BUILD" = "1" ]; then tools="$tools docker"; fi
 [ "$TARGET" = "kind" ] && tools="$tools kind"
 for c in $tools; do require_cmd "$c" || fail_fast; done
 
@@ -293,6 +332,12 @@ if [ "$TARGET" = "real" ]; then
 		fail_fast
 	fi
 	kubectl get nodes >/dev/null 2>&1 || { info "kubectl cannot reach the cluster"; fail_fast; }
+	existing_gpu=$(kubectl get nodes -o jsonpath='{range .items[*]}{.status.allocatable.nvidia\.com/gpu}{"\n"}{end}' 2>/dev/null | sed '/^$/d; /^0$/d' | head -1)
+	if [ -n "$existing_gpu" ]; then
+		info "WARNING: a node already advertises nvidia.com/gpu (official GPU Operator?)."
+		info "         This run installs a second device plugin and labeler for the same resource."
+		info "         Pause the existing device plugin/GFD first, or the two will fight."
+	fi
 	case ",$PHASES," in
 	*,switches,*)
 		info "refusing PHASES=switches on TARGET=real: it moves the node's container toolkit"
@@ -300,7 +345,11 @@ if [ "$TARGET" = "real" ]; then
 		;;
 	esac
 fi
-info "docker  $(docker version --format '{{.Server.Version}}' 2>/dev/null || echo '?')"
+if command -v docker >/dev/null 2>&1; then
+	info "docker  $(docker version --format '{{.Server.Version}}' 2>/dev/null || echo '?')"
+else
+	info "docker  (not installed; TARGET=real BUILD=0 uses prebuilt images)"
+fi
 info "kind    $(kind version 2>/dev/null | awk '{print $2}')"
 info "kubectl $(kubectl version --client -o json 2>/dev/null | sed -n 's/.*"gitVersion": "\([^"]*\)".*/\1/p' | head -1)"
 info "proxy   HTTP_PROXY=${HTTP_PROXY:-<unset>}"
@@ -509,9 +558,9 @@ if step nfd "installing node-feature-discovery ${NFD_VERSION}"; then
 		}
 	fi
 	wait_until 240 "nfd-master is ready" \
-		'k -n "$NFD_NAMESPACE" rollout status deploy/nfd-master --timeout=5s'
+		'k -n "$NFD_NAMESPACE" rollout status deploy/${NFD_MASTER_DEPLOY} --timeout=5s'
 	wait_until 240 "nfd-worker is ready" \
-		'k -n "$NFD_NAMESPACE" rollout status ds/nfd-worker --timeout=5s'
+		'k -n "$NFD_NAMESPACE" rollout status ds/${NFD_WORKER_DS} --timeout=5s'
 	ok "NFD is installed and its worker runs"
 
 	wait_until 180 "operator's NodeFeatureRule reaches NFD" \
@@ -520,11 +569,15 @@ if step nfd "installing node-feature-discovery ${NFD_VERSION}"; then
 		"the rule asks NFD for accelerator.com/device=true"
 	assert_eq "$(k get nodefeaturerule accelerator-detection -o jsonpath='{.spec.rules[0].labels.accelerator\.com/vendor}' 2>/dev/null)" "" \
 		"the rule does not claim accelerator.com/vendor (the labeler owns it)"
-	# With NFD present but no matching hardware, the diagnostic must name the real cause.
-	wait_until 120 "nodeFeature reports the unlabelled state" \
-		'[ "$(component_field nodeFeature state)" = "NotReady" ]'
-	assert_contains "$(component_field nodeFeature message)" "deviceClassWhitelist" \
-		"the NoLabelledNode message explains the PCI whitelist requirement"
+	if [ "$TARGET" = "kind" ]; then
+		# With NFD present but no matching hardware, the diagnostic must name the real
+		# cause. On a real GPU node the rule matches immediately and nodeFeature goes
+		# Ready, so this state is not expected there.
+		wait_until 120 "nodeFeature reports the unlabelled state" \
+			'[ "$(component_field nodeFeature state)" = "NotReady" ]'
+		assert_contains "$(component_field nodeFeature message)" "deviceClassWhitelist" \
+			"the NoLabelledNode message explains the PCI whitelist requirement"
+	fi
 fi
 
 # -------------------------------------------------------------------- fixtures
@@ -584,13 +637,13 @@ done" >/dev/null
 
 	# NFD reads the host sysfs under /host-sys; point only the PCI device directory
 	# at the fixture so every other feature source keeps working.
-	k -n "$NFD_NAMESPACE" patch ds nfd-worker --type=strategic -p '{
+	k -n "$NFD_NAMESPACE" patch ds "$NFD_WORKER_DS" --type=strategic -p '{
   "spec":{"template":{"spec":{
     "volumes":[{"name":"e2e-pci","hostPath":{"path":"'"${FIXTURES}"'/sys/bus/pci/devices","type":"DirectoryOrCreate"}}],
     "containers":[{"name":"nfd-worker","volumeMounts":[{"name":"e2e-pci","mountPath":"/host-sys/bus/pci/devices","readOnly":true}]}]
   }}}}' >/dev/null
 	wait_until 240 "nfd-worker picked up the fixtures" \
-		'k -n "$NFD_NAMESPACE" rollout status ds/nfd-worker --timeout=5s'
+		'k -n "$NFD_NAMESPACE" rollout status ds/${NFD_WORKER_DS} --timeout=5s'
 
 	wait_until 300 "NFD labels the node from our NodeFeatureRule" \
 		'[ "$(node_get "{.metadata.labels.accelerator\.com/device}")" = "true" ]'
@@ -805,7 +858,11 @@ fi
 
 # ---------------------------------------------------------------- NFD config sync
 if step nfdconfig "NFD config sync (spec.nodeFeature.syncWorkerConfig)"; then
-	cm=$(k -n "$NFD_NAMESPACE" get cm -o go-template='{{range .items}}{{.metadata.name}}{{"\n"}}{{end}}' | grep '^nfd-worker-conf' | head -1)
+	if [ -n "${NFD_WORKER_CM:-}" ]; then
+		cm="$NFD_WORKER_CM"
+	else
+		cm=$(k -n "$NFD_NAMESPACE" get cm -o go-template='{{range .items}}{{.metadata.name}}{{"\n"}}{{end}}' | grep '^nfd-worker-conf' | head -1)
+	fi
 	assert_ne "$cm" "" "found NFD's worker ConfigMap (kustomize appends a hash: ${cm})"
 	conf() { k -n "$NFD_NAMESPACE" get cm "$cm" -o go-template='{{index .data "nfd-worker.conf"}}' 2>/dev/null; }
 

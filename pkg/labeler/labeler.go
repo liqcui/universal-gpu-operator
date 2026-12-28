@@ -50,6 +50,14 @@ type Input struct {
 	// (amd.com/gpu.*, thead.com/ppu.present, ppu.alibabacloud.com/gpu.*, ...),
 	// so node selectors written for the official operators keep working.
 	VendorLabels map[string]string
+	// Incomplete is true when a detected vendor failed this cycle (driver,
+	// runtime or enumerate error). Its vendor labels are absent from VendorLabels,
+	// so without this flag Compute would retract keys that were correct a cycle
+	// ago and put them back on the next success — a visible label blip during a
+	// rollout or a transient driver error. Patcher keeps previously-owned keys
+	// while the cycle is incomplete; the unified labels still report
+	// ready=false/count=0.
+	Incomplete bool
 }
 
 // noneValue is the honest value for a label whose subject does not exist.
@@ -206,6 +214,11 @@ func (p *Patcher) Sync(ctx context.Context, in Input, observed Observed) error {
 			observed = ObservedFrom(node.Labels, node.Annotations[ManagedLabelsAnnotation])
 		}
 	}
+	if in.Incomplete {
+		// A vendor failed this cycle; preserve the labels it owned instead of
+		// retracting them. They are recomputed once it recovers.
+		next = preserveOwned(next, observed, p.last)
+	}
 	owned := p.owned
 	if observed.Valid {
 		owned = map[string]string{}
@@ -333,6 +346,29 @@ func patchBody(prev, next map[string]string) map[string]interface{} {
 		}
 	}
 	return out
+}
+
+// preserveOwned re-adds labels this operator already owns but could not compute
+// this cycle. Only keys we own are touched: another component's labels can never
+// be written from here. Values come from the last successful cycle when known,
+// otherwise from the live node (the rollout case, where p.last is still empty).
+func preserveOwned(next map[string]string, observed Observed, last map[string]string) map[string]string {
+	for k, v := range last {
+		if _, ok := next[k]; !ok {
+			next[k] = v
+		}
+	}
+	if observed.Valid {
+		for _, k := range observed.ManagedKeys {
+			if _, ok := next[k]; ok {
+				continue
+			}
+			if v, ok := observed.Labels[k]; ok {
+				next[k] = v
+			}
+		}
+	}
+	return next
 }
 
 // PatchCondition publishes the AcceleratorReady node condition and returns the

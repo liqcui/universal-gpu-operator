@@ -467,7 +467,7 @@ NodeFeatureRule 正常下发）。`workload` 的 GPU 真值断言未执行——
 ```bash
 # 工具链（本机无 Go，工作区自带的隔离缓存）
 go version                # go1.26.12 windows/amd64
-export GOPROXY=https://proxy.golang.org,direct HTTPS_PROXY=http://127.0.0.1:7900
+export GOPROXY=https://proxy.golang.org,direct HTTPS_PROXY=http://localhost:7900
 
 cd universal-gpu-operator
 go mod tidy               # 生成 go.sum（首次）

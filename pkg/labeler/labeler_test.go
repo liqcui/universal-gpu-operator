@@ -320,6 +320,75 @@ func TestSyncRetractsKeysRetiredByAPreviousRelease(t *testing.T) {
 	}
 }
 
+// A transient vendor failure must not retract the vendor's labels. On such a
+// cycle Compute cannot see the vendor's labels; the previous values stay until
+// enumeration succeeds again, while the unified labels still say ready=false.
+// Without this a rollout (empty in-memory cache) produced a visible label blip.
+func TestSyncPreservesVendorLabelsWhenCycleIncomplete(t *testing.T) {
+	const vendorKey = "nvidia.com/gpu.product"
+	mkNode := func() *corev1.Node {
+		return &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+			Name: "n1",
+			Labels: map[string]string{
+				resource.LabelInstalled: "true",
+				resource.LabelVendor:    "nvidia",
+				resource.LabelReady:     "false",
+				resource.LabelCount:     "0",
+				vendorKey:               "NVIDIA-GeForce-RTX-5070-Ti",
+			},
+			Annotations: map[string]string{
+				ManagedLabelsAnnotation: strings.Join([]string{
+					resource.LabelInstalled, resource.LabelVendor, resource.LabelReady,
+					resource.LabelCount, vendorKey,
+				}, ","),
+			},
+		}}
+	}
+	patchLabels := func(t *testing.T, in Input) map[string]*string {
+		t.Helper()
+		node := mkNode()
+		cs := fake.NewSimpleClientset(node)
+		var patch []byte
+		cs.PrependReactor("patch", "nodes", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			patch = a.(k8stesting.PatchAction).GetPatch()
+			return true, node, nil
+		})
+		p := &Patcher{Client: cs, NodeName: "n1"}
+		obs := ObservedFrom(node.Labels, node.Annotations[ManagedLabelsAnnotation])
+		if err := p.Sync(context.Background(), in, obs); err != nil {
+			t.Fatalf("Sync: %v", err)
+		}
+		var body struct {
+			Metadata struct {
+				Labels map[string]*string `json:"labels"`
+			} `json:"metadata"`
+		}
+		if err := json.Unmarshal(patch, &body); err != nil {
+			t.Fatalf("patch is not JSON: %v (%s)", err, patch)
+		}
+		return body.Metadata.Labels
+	}
+
+	broken := map[vendors.ID]bool{vendors.NVIDIA: false}
+	in := Input{
+		Detected:    []vendors.ID{vendors.NVIDIA},
+		VendorReady: broken,
+		Incomplete:  true,
+	}
+	got := patchLabels(t, in)
+	if v, ok := got[vendorKey]; !ok || v == nil || *v != "NVIDIA-GeForce-RTX-5070-Ti" {
+		t.Fatalf("incomplete cycle must preserve %s, got present=%v value=%v", vendorKey, ok, v)
+	}
+
+	// Once a full cycle completes (the vendor was enumerated; it simply has no
+	// labels to report), the stale vendor key must be retracted.
+	in.Incomplete = false
+	got = patchLabels(t, in)
+	if v, ok := got[vendorKey]; !ok || v != nil {
+		t.Fatalf("complete cycle must retract %s, got present=%v value=%v", vendorKey, ok, v)
+	}
+}
+
 func TestJoinSplitKeys(t *testing.T) {
 	m := map[string]string{"b": "1", "a": "2", resource.LabelVendor: "nvidia"}
 	joined := joinKeys(m)

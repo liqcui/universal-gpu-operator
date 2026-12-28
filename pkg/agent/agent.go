@@ -428,6 +428,7 @@ func (a *Agent) publish(ctx context.Context, snap *discovery.Snapshot, states []
 		Detected:     detected,
 		VendorReady:  vendorReady,
 		VendorLabels: vendorLabels,
+		Incomplete:   anyVendorFailed(states),
 	}
 
 	collected, err := collectMetrics(ctx, states)
@@ -530,6 +531,19 @@ func allVendorsReady(states []VendorState) bool {
 		}
 	}
 	return true
+}
+
+// anyVendorFailed reports whether a detected vendor failed this cycle. Disabled
+// vendors never appear in states, so they do not count; a detected vendor whose
+// driver, runtime or enumeration failed does. The labeler uses this to keep its
+// vendor labels instead of retracting them on a transient error.
+func anyVendorFailed(states []VendorState) bool {
+	for _, st := range states {
+		if !st.Ready {
+			return true
+		}
+	}
+	return false
 }
 
 // firstReasonToken turns "DriverNotReady: missing kernel modules: alixpu" into
